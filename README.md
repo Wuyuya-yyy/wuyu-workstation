@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="#协作演示">协作演示</a> &nbsp;·&nbsp;
+  <a href="#协作演示">演示解读</a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="#工作站界面">界面预览</a> &nbsp;·&nbsp;
   <a href="#协作成员">协作成员</a> &nbsp;·&nbsp;
@@ -32,16 +32,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/handoff.mp4"><strong>查看完整视频</strong></a>
+  <a href="https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/handoff.mp4"><strong>下载高清演示 MP4</strong></a>
   &nbsp;·&nbsp; 24 秒 &nbsp;·&nbsp; 1440 × 900 &nbsp;·&nbsp;
-  <a href="docs/media/handoff.mp4">MP4 原文件</a>
+  <a href="docs/media/handoff.mp4">查看文件详情</a>
 </p>
 
 ## 协作演示
 
-一次代码复核中，Codex 写好了页码压缩函数。Gemini 读完实现，提出了一个边界用例。输入 `[7, 7, 7]` 应只输出 `"7"`。工作站把意见交还给 Codex，它把这个用例写进了测试，并重新运行验证。
+Codex 写好页码压缩函数后，Gemini 提出一个容易漏掉的情况。如果输入的页码全都相同，比如 `[7, 7, 7]`，结果应该只有一个 `"7"`。工作站把建议交回给 Codex，Codex 随即补上测试，确认结果正确。
 
-上方视频用真实模型回执在原生界面中回放，压缩了等待时间。三个片段可以这样看。
+上方动图完整展示了这段 24 秒的演示。视频在工作站原生界面中回放真实的模型回复，缩短了等待时间。
 
 | 时间 | 片段 | 观察重点 |
 | --- | --- | --- |
