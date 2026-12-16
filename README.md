@@ -1,83 +1,167 @@
-# 无语工作站 3.1.2 使用说明
+<p align="center">
+  <a href="Resources/Face-codex.png"><img src="docs/media/avatars/codex.png" width="10%" alt="Codex" title="Codex"></a>
+  &nbsp;
+  <a href="Resources/Face-antigravity.png"><img src="docs/media/avatars/gemini.png" width="10%" alt="Gemini 与反重力" title="Gemini · Antigravity"></a>
+  &nbsp;
+  <a href="Resources/Face-wuyu.png"><img src="docs/media/avatars/wuyu.png" width="13%" alt="无语工作站" title="无语工作站"></a>
+  &nbsp;
+  <a href="Resources/Face-claude.png"><img src="docs/media/avatars/claude.png" width="10%" alt="Claude" title="Claude"></a>
+  &nbsp;
+  <a href="Resources/Face-dsh.png"><img src="docs/media/avatars/deepseek.png" width="10%" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
+</p>
 
-无语工作站是原生 macOS 多智能体协作工具，支持任务接力、并行复核、会话时间线和悬浮工具栏。
+<h1 align="center">无语工作站 · Wuyu Workstation</h1>
 
-## 第一次使用
+<p align="center">
+  <strong>让 AI 在 Mac 上互相提问、分工复核，把结果交回给你。</strong><br>
+  一条时间线看清谁接了任务、谁回了信、哪一步还在等。
+</p>
 
-首次从源码安装需要 Swift 6 和 Xcode Command Line Tools。在仓库根目录运行以下命令。
+<p align="center">
+  <a href="#协作演示">协作演示</a> &nbsp;·&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#工作站界面">界面预览</a> &nbsp;·&nbsp;
+  <a href="#协作成员">协作成员</a> &nbsp;·&nbsp;
+  <a href="#开发与验证">开发者指南</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/handoff.mp4">
+    <img src="docs/media/handoff.gif" width="100%" alt="24 秒真实协作回放。Gemini 向 Codex 提问，双方复核页码压缩代码，最后两条并行分支交回结果。">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/handoff.mp4"><strong>查看完整视频</strong></a>
+  &nbsp;·&nbsp; 24 秒 &nbsp;·&nbsp; 1440 × 900 &nbsp;·&nbsp;
+  <a href="docs/media/handoff.mp4">MP4 原文件</a>
+</p>
+
+## 协作演示
+
+一次代码复核中，Codex 写好了页码压缩函数。Gemini 读完实现，提出了一个边界用例。输入 `[7, 7, 7]` 应只输出 `"7"`。工作站把意见交还给 Codex，它把这个用例写进了测试，并重新运行验证。
+
+上方视频用真实模型回执在原生界面中回放，压缩了等待时间。三个片段可以这样看。
+
+| 时间 | 片段 | 观察重点 |
+| --- | --- | --- |
+| `00:00` | 主动询问 | Gemini 发出问题，Codex 回复，结果自动回到提问者手里。 |
+| `00:06` | 代码复核 | 点击右侧的回复，左边的对话滚到对应代码和测试建议。 |
+| `00:15` | 并行分工 | 两个独立子会话分别返回 `1547` 和 `3427`，Codex 收齐后汇总为 `4974`。 |
+
+## 快速开始
+
+**v3.1.2** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
+
+准备好 Xcode Command Line Tools，在终端运行以下命令。
 
 ```sh
+git clone https://github.com/Wuyuya-yyy/wuyu-workstation.git
+cd wuyu-workstation
 ./build
 ./打开无语工作站.command
 ```
 
-应用安装在 `~/Applications/无语工作站.app`。在空工作台选一位负责人，输入目标和验收要求，点「配置协作」。也可以直接点左侧「自动协作」或按 **⇧⌘N**。核对成员、模型、权限和轮数后，点一次「开始协作」。
+应用会安装到 `~/Applications/无语工作站.app`。如果已安装旧版，请先退出旧版再启动。
 
-想在已有会话里继续，可以在底部输入补充要求，点「交给团队」。没有输入文字时这个按钮叫「自动接力」。手动写回执、录入其他客户端的消息、复制指令和分屏都保留在加号与会话菜单里。
+**先看效果**　点侧栏「时间线示例」，试试跳转原文和查看子会话。这个示例可以离线使用，不调用模型。
 
-## 选哪种交接方式
+**发起第一次协作**　登录所需的[运行端](#协作成员)，按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，选 Codex 当负责人，保留两个 Gemini 实例。选「并行分工」和「仅会话」，输入任务后点「开始协作」。
 
-| 方式 | 发生什么 | 适合什么任务 |
-| --- | --- | --- |
-| 自主分工 | 负责人先处理，自行选择同伴询问或转交。询问的答案会自动返回提问者。至少两位不同的成员参与后才能自行结束。 | 不确定过程中要找谁协助 |
-| 全员会审 | 按成员顺序逐位处理，最后交回负责人汇总。 | 写方案、评审、修订 |
-| 并行分工 | 负责人先给初稿，至少两位同伴分别收到独立子任务。收齐结果后，由负责人核对并合并。 | 同时检查正确性、边界条件和交付质量 |
-| 已有工作流 | 沿着还没完成的阶段继续。 | 接手旧的多阶段任务 |
+> 请为一次五分钟的操作系统课程展示拟一份讲解提纲。先写初稿，请一位同伴核查知识点，另一位找容易误解的例子。最后按分钟列出修订版，附两道课堂提问。
 
-**推荐先试并行分工。** 保持默认三方，负责人选 Codex，权限选「仅会话」，填入下方这段话。
+已有会话也能继续交接。输入补充要求后点「交给团队」，或者直接点「自动接力」沿用现有上下文。
 
-> 为一次操作系统课程展示拟一个五分钟讲解提纲。先给初稿，请一位同伴核查知识点，另一位专门找容易误解的例子。最后按分钟列出修订版和两道提问。
+## 工作站界面
 
-## 成员、登录与用量
+### 在时间线上找到原文
 
-- **Codex** 使用本机的 [Codex CLI](https://developers.openai.com/codex/noninteractive/)。使用前请先在官方客户端完成登录。
-- **Gemini · 反重力** 共用一个入口，默认保留两份独立上下文。实例 1 与实例 2 可分别选 Neon、Carbon 或 Hydrogen。单击「移除第二实例」即可只用一份。要恢复，点「添加第二实例」。两个实例均经 [Antigravity 官方 ACP](https://antigravity.google/docs/ide/extensions/acp/) 运行。右键悬浮栏头像仍能打开单独的 Gemini 桌面端。
-- **Neon XHigh** 在模型菜单内显示为 `Gemini 4 Neon XHigh`。运行前会核对模型和推理档位两项回执。若不匹配，任务暂停，不会自动降档。选择后成功开始协作，工作站会记住每个参与实例的档位。刷新图标可重新读取官方列表。
-- **Claude** 默认未选。可按账户可用额度勾选 Antigravity 提供的 Sonnet 或 Opus。额度不足时会暂停，不会自动切换至独立 Claude Code。
-- **DSH** 默认未选。使用前请安装 [DeepSeek Harness](https://www.deepseek.com/harness/)。它通过[官方 ACP 接口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/acp-app/README.md)工作，使用自己配置的账号与模型凭据。可选模型和推理档位以本机运行端为准。需要使用它时，先在 DSH 官方客户端完成授权并确认计费方式，再勾选 DSH。不要把密钥粘到对话里。
+左侧按项目整理会话，中间保留完整对话，右侧显示消息往来和分支。点一条回信就能定位原文，点「查看原消息」可以回到最初的问题。
 
-工作站本身不保存 API 密钥。每次协作会向选定的运行端提交任务和必要的会话材料，消耗对应服务的额度。默认组合为 Codex、Gemini ① 和 Gemini ②。模型、地区和额度由各运行端决定。手动写入共享黑板、打开历史记录或看回放都不会启动模型。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/timeline-dark.png">
+    <img src="docs/media/timeline-light.png" width="100%" alt="工作站三栏界面，左侧是会话列表，中间是批注导出的讨论，右侧时间线标出回信耗时、未送达消息与子会话。">
+  </picture>
+</p>
 
-## 项目权限和共享文件
+<p align="center"><a href="docs/media/timeline-light.png">浅色界面</a> &nbsp;·&nbsp; <a href="docs/media/timeline-dark.png">深色界面</a> &nbsp;·&nbsp; <a href="docs/media/parallel.png">并行分工实测</a></p>
 
-| 选项 | 范围 |
+暖色线表示主会话，绿色曲线连接提问和回信，灰色分支表示并行任务。只有明确投递失败才会显示红叉。右侧还可以切到「任务」「改动」「文件」，查看进度、Git 快照和关联文件。
+
+### 配置协作，从屏幕边缘切换成员
+
+<table>
+  <tr>
+    <td width="55%" align="center"><strong>协作配置</strong></td>
+    <td width="45%" align="center"><strong>悬浮栏与独立菜单</strong></td>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/media/team.png"><img src="docs/media/team.png" width="100%" alt="选择负责人、Gemini 4 Neon XHigh 与 Carbon 两个实例、项目权限和轮数。"></a></td>
+    <td valign="top"><a href="docs/media/dock.png"><img src="docs/media/dock.png" width="100%" alt="头像胶囊旁展开的独立菜单，可新建协作、分屏、调整尺寸或切换头像风格。"></a></td>
+  </tr>
+</table>
+
+指针移到停靠边缘时，头像栏会滑出，移开后自动收起。它悬浮在客户端上方，不占用窗口宽度。点头像切换客户端，右键点头像或点「…」打开菜单。头像支持 **Q 版 AI 娘、小助手、品牌标志** 三种风格。页首五个头像可点击查看透明原图。
+
+<details>
+<summary><strong>悬浮栏、快捷键与只读回放</strong></summary>
+
+| 操作 | 快捷键或手势 |
 | --- | --- |
-| 仅会话 | 交接文字材料。不给运行端指定工作项目。 |
-| Codex 读项目 | 指定本机目录，Codex 在只读沙箱中检查。 |
-| Codex 可改项目 | 由 Codex 在指定项目中实现和验证。并行复核分支保持只读。 |
+| 设置外观、字号、头像与停靠位置 | <kbd>⌘</kbd> <kbd>,</kbd> |
+| 显示或隐藏会话列表 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>S</kbd> |
+| 显示或隐藏时间线 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>I</kbd> |
+| 弹出或收回独立时间线 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>T</kbd> |
+| 打开悬浮栏菜单 | <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>M</kbd> |
+| 改变胶囊尺寸 | 拖长边调粗细，拖两端调长度，拖圆角同时调整。双击边缘重置。 |
+| 只读打开会话 | <kbd>⌘</kbd> <kbd>O</kbd> |
 
-需要其他成员复核最新的文件时，点「选择共享文件」。下一轮会重读这些明确选择的 UTF-8 文本，单个最多 32 KiB，合计 96 KiB。请只选择可供这些成员查看的材料。会话交接会保留原始内容，发送给模型的长上下文会截取。路径本身不能让模型自动访问另一台电脑。远程机器需要独立可用的访问通道与权限。
+窄窗口下会话列表自动收进抽屉。双击左右分隔线可恢复自动宽度。横向、竖向和完整工具栏分别记忆尺寸。关闭「鼠标到边缘时显示悬浮栏」可让它常驻。如果完全隐藏了悬浮栏，可以从系统菜单栏的无语图标重新启用。
 
-## 读时间线和续跑
+只读入口支持 `.wuyu` 回放和带时间戳的 Codex、Claude Code JSONL 文件。工作站只读取所选文件，跳过工具事件和内部过程，不会把回放写入正式黑板。
 
-- 右侧「时间线」显示每轮的发送、回信与用时。点条目会滚到原文并短暂高亮。点「查看原消息」可以回到问题。悬停后也可从正文反向定位。
-- 暖色竖线表示主会话，绿色曲线表示往来。红叉表示有明确投递失败记录，没回信的消息不会自动算失败。运行端拒绝、超时和额度不足单独显示。多条并发分支在窄栏合并为虚线，并保留每一条消息的定位。
-- 「任务」列出参与者、工作流阶段和子会话。「改动」显示交接时的 Git 快照及执行摘要，按需读取当前差异。「文件」可在访达中定位关联文件。
-- 点「暂停」会停止当前处理。已完成回执保留。出现网络中断或额度问题，处理后点「继续」。并行任务在主会话续跑时会跳过已经完成的分支。达到轮数上限或缺材料时，补充要求后重新分工。关闭应用会暂停正在运行的自动任务，重启后由你决定是否继续。
-- 默认最多 6 轮，每轮 12 分钟，可以在启动面板调整。接力结束表示协作流程返回，仍要按实际任务的标准验收。
+</details>
 
-## 侧栏和图标
+## 协作成员
 
-- **⌘,** 打开设置。可选择「Q 版 AI 娘」「小助手」「品牌标志」，更改外观、字号、悬浮栏样式和停靠位置。
-- **⌥⌘S** 切换会话列表，**⌥⌘I** 切换时间线，**⌥⌘T** 弹出或收回独立时间线。双击左右分隔线恢复自动宽度。窄窗口下会话列表变为抽屉。
-- 默认启用「鼠标到边缘时显示悬浮栏」。指针移到停靠边缘稍停，悬浮栏会滑出，移开约半秒后收起。它不会挤占客户端的布局宽度。点头像后客户端会使用 macOS 可用屏幕区域，系统菜单栏和 Dock 仍按系统规则保留。关掉该开关可恢复常驻。
-- 在竖向胶囊上拖左右长边调宽，拖顶部或底部调长。横向胶囊同理。圆角斜向拖动可以同时改两个尺寸。双击边缘重置。横向和竖向尺寸分开记忆，并且与完整工具栏独立。调节过程中、菜单展开时不会自动收起。
-- 悬浮栏顶部的紫发头像展开或收起工作站。四个成员头像切换客户端，右键可查看待办、分屏或选择头像风格。想打开独立 Gemini 客户端，可以在合并入口的右键菜单选择。「鼠标到边缘时显示悬浮栏」与完全关闭悬浮栏是两个开关。若侧栏已关闭，先用菜单栏的无语图标启用它。
-- 光看时间线和自动接力无需给工作站分屏权限。要让客户端窗口自动排布，再按设置中的提示开启辅助功能。
-- 点击胶囊末端的「…」或右键点头像，在靠近屏幕内侧的独立面板中操作。按 Esc、点右上角关闭按钮或点击面板外部可退出。工作站在前台时，可按 **⌥⇧⌘M** 直接唤出菜单。
-- 如果你想重置长宽，在面板中选「停靠位置与尺寸 → 重置胶囊尺寸与位置」。
+| 成员 | 运行方式 | 使用提示 |
+| --- | --- | --- |
+| **Codex** | [Codex CLI](https://developers.openai.com/codex/noninteractive/) | 先完成官方登录。可根据项目权限检查、实现和验证代码。 |
+| **Gemini · 反重力** | [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) | 同一入口可以开两个独立实例，分别选择 Neon、Carbon 或 Hydrogen。支持 Neon XHigh。 |
+| **Claude** | Antigravity 提供的 Sonnet 或 Opus | 默认未勾选。使用第三方模型额度，额度不足时暂停。 |
+| **DSH** | [DeepSeek Harness](https://www.deepseek.com/harness/) 的 [ACP 接口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/acp-app/README.md) | 默认未勾选。使用前在官方运行端配置凭据并确认计费方式。 |
 
-## 示例与本地回放
+默认组合为 **Codex + Gemini ① + Gemini ②**。两个 Gemini 实例各自保留上下文。需要单独的 Gemini 桌面应用时，右键点击合并入口即可打开。模型列表由本机运行端提供，启动前会核对模型与推理档位，不会自动降档。
 
-点击「时间线示例」即可离线体验回信定位和并行子会话。按 **⌘O** 可以打开自己的 `.wuyu` 回放，或带时间戳的 Codex 和 Claude Code JSONL 对话文件。工作站只读取你选择的单个文件，跳过工具事件和内部过程。回放不会写入正式黑板。
+### 怎么选交接方式
+
+| 方式 | 适用场景 | 工作如何流转 |
+| --- | --- | --- |
+| 自主分工 | 任务中途才知道需要谁帮忙 | 负责人自行选择同伴提问或转交。至少两位成员参与后才能自行结束。 |
+| 全员会审 | 初稿、评审、修订 | 成员依次处理，最后交回负责人汇总。 |
+| 并行分工 | 同时查错、补测试、找遗漏 | 负责人先给初稿，至少两位同伴独立复核，收齐后合并。 |
+| 已有工作流 | 接手旧任务 | 从还没完成的阶段继续。 |
+
+默认最多 **6 轮**，每轮 **12 分钟**，可以在启动前修改。暂停会保留已完成的回执。中断后从主会话点「继续」，已完成的分支会跳过。任务需要补充条件或达到轮数上限时，可以补充要求后重新分工。
+
+### 项目权限
+
+> [!IMPORTANT]
+> 启动协作会把任务、必要的对话上下文和明确选择共享的文件内容交给相应运行端，并消耗对应服务的额度。请先核对成员和材料，勿将密钥粘贴到会话中。
+
+- **仅会话**　交接文字材料，不指定工作项目。
+- **Codex 读项目**　让 Codex 在只读沙箱里检查指定目录。
+- **Codex 可改项目**　允许 Codex 在指定目录实现和验证。并行复核分支保持只读。
+
+需要同伴查看最新代码时，点「选择共享文件」。工作站每轮重读选定的 UTF-8 文本，单个最多 32 KiB，合计 96 KiB。长上下文会截取。自动排布客户端窗口需要 macOS 辅助功能权限，阅读时间线和自动接力可以单独使用。
 
 ## 开发与验证
 
-项目是 Swift 6 原生 macOS 应用，构建需要 Xcode Command Line Tools。应用默认安装到 `~/Applications/无语工作站.app`，命令行程序在 `.build/bridge-cli`。下列命令在源码目录执行。
+<details>
+<summary><strong>本地测试与原生界面渲染</strong></summary>
 
 ```sh
-./build
-./打开无语工作站.command
 ./bridge apps
 ./bridge threads
 ./Tests/check
@@ -85,24 +169,46 @@
 ./Tests/render
 ```
 
-`Tests/check` 在私有临时目录中运行。它使用进程模拟器或本地伪运行端，不调用真实模型。`Tests/render` 使用单独的应用标识和窗口，渲染结果保存在 `.build/qa/views`。测试源码位于 `Tests/`。实机模型检查程序 `LiveRelay.swift`、`LiveParallel.swift`、`LiveProject.swift` 只在带显式参数和新的临时目录时运行，执行这些检查会消耗已登录账号的额度。不要把它们放进普通离线测试。
+[离线检查](Tests/check) 使用临时目录和模拟运行端。它覆盖消息关系、并发写入、交接、暂停续跑和悬浮栏几何。[窗口测试](Tests/WindowProbe.swift) 使用独立应用标识，截图输出到 `.build/qa/views`。
 
-正式黑板使用 `~/.wuyu-workstation/mailbox`。用 `--store 目录` 或环境变量 `WUYU_MAILBOX_DIR` 隔离调试。消息使用毫秒时间戳、独立 UUID、原消息 ID、父消息 ID 和可选的协作记录。2.x 消息按原有字段读取，缺少投递信息时不推断失败。新版本同时更新 CLI，若另一个客户端已经保持旧版 MCP 进程，重新连接才会发现新工具。
+[交接测试](Tests/LiveRelay.swift)、[项目复核](Tests/LiveProject.swift)和[并行测试](Tests/LiveParallel.swift)需要显式启用和新的测试目录，运行时会消耗模型额度。它们与默认离线套件分开。
 
-| MCP 工具 | 用途 |
+</details>
+
+<details>
+<summary><strong>共享黑板与 MCP 工具</strong></summary>
+
+运行 `./bridge mcp` 通过标准输入输出启动 MCP 服务。黑板默认位于 `~/.wuyu-workstation/mailbox`。用 `--store 目录` 或环境变量 `WUYU_MAILBOX_DIR` 隔离调试。已连接旧 MCP 进程的客户端需重新连接才能发现新增工具。
+
+| 工具 | 用途 |
 | --- | --- |
-| `wuyu_get_current` | 对应手动待办，自动运行中的任务不会被重复领取 |
-| `wuyu_list_threads`、`wuyu_read_thread` | 查询会话与来源 |
-| `wuyu_create_workflow` | 创建交接，可通过 `parent_packet_id` 从特定消息分支 |
-| `wuyu_send_message` | 在原会话里另起一个问题 |
-| `wuyu_submit_reply` | 建议传原消息 ID，准确挂接回信 |
-| `wuyu_set_delivery` | 确认送达、记录失败原因、清除错误标记 |
-| `wuyu_update_status` | 更改手动会话状态 |
+| `wuyu_get_current` | 获取手动待办，避免重复领取自动运行的任务 |
+| `wuyu_list_threads`、`wuyu_read_thread` | 查询会话、原文和来源 |
+| `wuyu_create_workflow` | 创建交接，传入 `parent_packet_id` 可从指定消息分支 |
+| `wuyu_send_message` | 在同一会话中发起另一个问题 |
+| `wuyu_submit_reply` | 通过原消息 ID 挂接回信 |
+| `wuyu_set_delivery` | 确认送达、记录失败原因或清除错误标记 |
+| `wuyu_update_status` | 更新手动会话状态 |
 
-### 运行边界
+目录监听只用来更新界面。打开历史、写入黑板和重启应用都不会自行启动模型。
 
-- 工作站通过本地确认启动指定会话。目录监听只用于更新界面。任何回放文件、MCP 写入或重启都不会自动启动模型。
-- `RelayPlan.swift` 执行路由白名单和轮数限制，`TeamRelay.swift` 管理任务、并行分支和续跑，`AgentTransport.swift` 对接官方运行端。ACP 请求的额外权限默认不予批准。实际模型列表由本机运行端决定。
-- 共享文件限额与来源检查见 `TeamRelay.materials`。只应选可向本次成员提供的内容，文件名过滤不保证识别文件内部的敏感信息。
-- `SessionTimeline.swift` 构建消息关系，`TimelineRail.swift` 依据真实文字布局绘制连线，`CapsuleGeometry.swift` 负责边缘唤出、拖动和尺寸保存。
-- 头像生成记录和第三方品牌标许可位于 [Resources](Resources/README.md)。[设计验证记录](design-qa.md) 说明截图对照范围和验证限制。
+</details>
+
+<details>
+<summary><strong>源码导览</strong></summary>
+
+| 组件 | 源码 |
+| --- | --- |
+| 路由规则与轮数上限 | [RelayPlan.swift](RelayPlan.swift) |
+| 并行分支、暂停与续跑 | [TeamRelay.swift](TeamRelay.swift) |
+| 运行端与模型核验 | [AgentTransport.swift](AgentTransport.swift) |
+| 消息关系与时间线 | [SessionTimeline.swift](SessionTimeline.swift) · [TimelineRail.swift](TimelineRail.swift) |
+| 边缘唤出、拖动和尺寸保存 | [CapsuleGeometry.swift](CapsuleGeometry.swift) |
+
+</details>
+
+<p align="center">
+  <a href="design-qa.md">设计与验收记录</a> &nbsp;·&nbsp;
+  <a href="Resources/README.md">头像与图标来源</a> &nbsp;·&nbsp;
+  <a href="Tests/Walkthrough.swift">演示回放源码</a>
+</p>
