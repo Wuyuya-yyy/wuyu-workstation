@@ -24,16 +24,20 @@ final class CodexRunner: ObservableObject {
 
     private var activeProcess: Process?
     private var timerTask: Task<Void, Never>?
+    private var cancelRequested = false
+    private let binaryOverride: String?
+
+    init(binaryOverride: String? = nil) { self.binaryOverride = binaryOverride }
 
     var isRunning: Bool { runningThreadID != nil }
 
     func cancel() {
-        activeProcess?.terminate()
-        activeProcess = nil
+        guard let activeProcess else { return }
+        cancelRequested = true
+        if activeProcess.isRunning { activeProcess.terminate() }
         timerTask?.cancel()
         timerTask = nil
-        runningThreadID = nil
-        liveStatusText = "已手动停止 Codex 运行。"
+        liveStatusText = "正在停止 Codex…"
     }
 
     func run(
@@ -47,17 +51,20 @@ final class CodexRunner: ObservableObject {
             return
         }
 
-        guard let codexBin = resolveCodexBinary() else {
-            onComplete(.failure(BridgeError("未在本机找到 codex CLI，请确认 codex 已安装。")))
+        guard let codexBin = binaryOverride ?? resolveCodexBinary() else {
+            let reason = "未在本机找到 Codex CLI。"
+            try? store.updateExecution(for: thread, starting: false, failure: reason)
+            onComplete(.failure(BridgeError(reason)))
             return
         }
 
+        do { try store.updateExecution(for: thread, starting: true) }
+        catch { onComplete(.failure(error)); return }
+        cancelRequested = false
         runningThreadID = thread.id
         liveStatusText = "正在启动 Codex（\(sandbox.label)）…"
         liveLogLines = ["→ 使用模型引擎：\(codexBin)", "→ 沙箱模式：\(sandbox.label)"]
         elapsedSeconds = 0
-
-        _ = try? store.updateStatus(threadOrPacketId: thread.id, status: .inProgress)
 
         timerTask?.cancel()
         timerTask = Task { @MainActor [weak self] in
@@ -120,14 +127,25 @@ final class CodexRunner: ObservableObject {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         self.activeProcess = process
+        // Install before launch. Extremely short-lived commands may have already
+        // exited by the time a background executor finishes reading the pipes.
+        let (exits, exitSignal) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        process.terminationHandler = { finished in
+            exitSignal.yield(finished.terminationStatus)
+            exitSignal.finish()
+        }
 
         Task.detached { [weak self] in
             var lastAgentMessage = ""
-            var stderrBuffer = ""
+            var runSummary = RunSummary()
+            var turnFailed = false
+            var acknowledged = false
 
             do {
                 try process.run()
             } catch {
+                exitSignal.finish()
+                try? store.updateExecution(for: thread, starting: false, failure: "无法启动本地 Codex 进程。")
                 await MainActor.run {
                     self?.finishCleanup()
                     onComplete(.failure(BridgeError("启动 Codex 失败：\(error.localizedDescription)")))
@@ -135,27 +153,51 @@ final class CodexRunner: ObservableObject {
                 return
             }
 
-            if let data = prompt.data(using: .utf8) {
-                stdinPipe.fileHandleForWriting.write(data)
+            let cancelled = await MainActor.run { self?.cancelRequested != false }
+            if cancelled && process.isRunning { process.terminate() }
+            // Drain both output streams while writing stdin. A large prompt must not
+            // deadlock with a child reporting an early diagnostic or login error.
+            DispatchQueue.global(qos: .utility).async {
+                let input = stdinPipe.fileHandleForWriting
+                defer { try? input.close() }
+                guard !cancelled else { return }
+                _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? input.write(contentsOf: Data(prompt.utf8))
             }
-            try? stdinPipe.fileHandleForWriting.close()
-
-            let stderrTask = Task.detached { () -> String in
-                let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                return String(data: data, encoding: .utf8) ?? ""
+            let (errors, errorSignal) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            DispatchQueue.global(qos: .utility).async {
+                var preview = Data()
+                while true {
+                    let data = stderrPipe.fileHandleForReading.availableData
+                    if data.isEmpty { break }
+                    if preview.count < 4096 { preview.append(data.prefix(4096 - preview.count)) }
+                }
+                errorSignal.yield(String(decoding: preview, as: UTF8.self))
+                errorSignal.finish()
             }
 
             let handle = stdoutPipe.fileHandleForReading
             var lineBuffer = Data()
             while true {
                 let chunk = handle.availableData
-                if chunk.isEmpty { break }
                 lineBuffer.append(chunk)
+                if chunk.isEmpty && !lineBuffer.isEmpty { lineBuffer.append(UInt8(ascii: "\n")) }
                 while let nlIndex = lineBuffer.firstIndex(of: UInt8(ascii: "\n")) {
                     let lineData = lineBuffer[..<nlIndex]
                     lineBuffer.removeSubrange(...nlIndex)
                     if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !line.isEmpty {
+                        if let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                           let type = json["type"] as? String {
+                            if type == "turn.failed" { turnFailed = true }
+                            if type == "turn.started" && !acknowledged && thread.latest.to == .codex {
+                                acknowledged = true
+                                _ = try? store.recordDelivery(thread.latest.id, state: .delivered, detail: "本地 Codex 已接收任务。")
+                            }
+                            if type == "item.completed", let item = json["item"] as? [String: Any] {
+                                Self.collect(item, into: &runSummary)
+                            }
+                        }
                         if let parsed = Self.parseCodexEvent(line) {
                             if let msg = parsed.agentText, !msg.isEmpty {
                                 lastAgentMessage = msg
@@ -170,11 +212,13 @@ final class CodexRunner: ObservableObject {
                         }
                     }
                 }
+                if chunk.isEmpty { break }
             }
 
-            process.waitUntilExit()
-            stderrBuffer = await stderrTask.value
-            let exitCode = process.terminationStatus
+            var exitIterator = exits.makeAsyncIterator()
+            let exitCode = await exitIterator.next() ?? -1
+            var errorIterator = errors.makeAsyncIterator()
+            let stderrBuffer = await errorIterator.next() ?? ""
 
             let outputFromFile = (try? String(contentsOf: outFile, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -182,25 +226,30 @@ final class CodexRunner: ObservableObject {
 
             let finalBody = !outputFromFile.isEmpty ? outputFromFile : lastAgentMessage.trimmingCharacters(in: .whitespacesAndNewlines)
 
+            let summary = runSummary
+            let failed = turnFailed || exitCode != 0
             await MainActor.run {
                 guard let self else { return }
-                let wasCancelled = self.runningThreadID == nil
+                let wasCancelled = self.cancelRequested
                 self.finishCleanup()
                 if wasCancelled {
-                    _ = try? store.updateStatus(threadOrPacketId: thread.id, status: .open)
+                    try? store.updateExecution(for: thread, starting: false)
+                    onComplete(.failure(CancellationError()))
                     return
                 }
-                if exitCode != 0 && finalBody.isEmpty {
-                    _ = try? store.updateStatus(threadOrPacketId: thread.id, status: .open)
+                if failed || finalBody.isEmpty {
+                    let reason = failed ? "Codex 本轮失败（退出码 \(exitCode)），未写入回执。" : "Codex 未返回正文，未写入回执。"
+                    try? store.updateExecution(for: thread, starting: false, failure: reason)
                     let errPreview = String(stderrBuffer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
-                    onComplete(.failure(BridgeError("Codex 执行退出（code \(exitCode)）：\(errPreview.isEmpty ? "请检查本地 codex 登录状态" : errPreview)")))
+                    onComplete(.failure(BridgeError(reason + errPreview)))
                     return
                 }
-                let bodyToSave = finalBody.isEmpty ? "Codex 已执行完毕（未输出正文，退出码 \(exitCode)）。" : finalBody
                 do {
-                    let saved = try store.reply(to: thread.latest.id, from: .codex, body: bodyToSave)
+                    let saved = try store.reply(to: thread.latest.id, from: .codex, body: finalBody,
+                                                runSummary: summary.label.isEmpty ? nil : summary)
                     onComplete(.success(saved))
                 } catch {
+                    try? store.updateExecution(for: thread, starting: false, failure: "Codex 回执写入失败。")
                     onComplete(.failure(error))
                 }
             }
@@ -212,6 +261,22 @@ final class CodexRunner: ObservableObject {
         timerTask?.cancel()
         timerTask = nil
         runningThreadID = nil
+        cancelRequested = false
+    }
+
+    nonisolated static func collect(_ item: [String: Any], into summary: inout RunSummary) {
+        switch item["type"] as? String {
+        case "command_execution":
+            summary.commands += 1
+            if let code = item["exit_code"] as? Int, code != 0 { summary.nonzeroExits += 1 }
+        case "file_change":
+            for change in item["changes"] as? [[String: Any]] ?? [] {
+                guard let path = change["path"] as? String, !path.isEmpty, path.utf8.count <= 4096,
+                      !summary.changedFiles.contains(path), summary.changedFiles.count < 256 else { continue }
+                summary.changedFiles.append(path)
+            }
+        default: break
+        }
     }
 
     private func appendLog(_ line: String) {
@@ -244,7 +309,7 @@ final class CodexRunner: ObservableObject {
         return nil
     }
 
-    private nonisolated static func injectSystemProxyIfEnabled(into env: inout [String: String]) {
+    nonisolated static func injectSystemProxyIfEnabled(into env: inout [String: String]) {
         guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return }
         if (settings[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1,
            let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
@@ -282,7 +347,7 @@ final class CodexRunner: ObservableObject {
         }
         lines.append("\n## 历史协作记录")
         for (idx, msg) in thread.messages.enumerated() {
-            lines.append("\n### 第 \(idx + 1) 轮 · \(msg.from.label) → \(msg.to.label)\n\(msg.body)")
+            lines.append("\n### 第 \(idx + 1) 轮 · \(msg.senderLabel) → \(msg.recipientLabel)\n\(msg.body)")
         }
         lines.append("\n请完成本阶段任务，直接给出结构化的最终回执正文。")
         return lines.joined(separator: "\n")

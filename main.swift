@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 private let usage = """
-无语工作站 2.1 · 多模型桌面调度台与共享黑板
+无语工作站 3.1.2 · 会话时间线与共享黑板
 
 用法：bridge [--store 目录] 命令
   mcp                              以标准 stdio 模式启动本地 MCP Server
@@ -12,12 +12,15 @@ private let usage = """
   current [客户端]                  读取当前最需要处理的活跃线程（JSON）
   read 交接ID                       读取单条完整交接（JSON）
   send 发送方 接收方 '标题' 文件     保存新任务，输出摘要（JSON）
+  message 线程ID 发送方 接收方 文件   在原会话追加提问，不推进工作流
+  branch 父消息ID 发送方 接收方 '标题' 文件   新建独立子会话
+  delivery 消息ID 状态 [说明]       显式送达标记（delivered / failed / pending）
   reply 交接ID 发送方 文件           写入回执，输出摘要（JSON）
   status 线程ID 状态                更新线程状态（open/in_progress/replied/done/archived）
   delete 线程ID                     删除整个协作线程
-  apps                             检查四个客户端的绑定与安装路径
+  apps                             检查五个客户端的绑定与安装路径
 
-客户端：codex、antigravity、gemini、claude。用 - 从标准输入读取 UTF-8 正文。
+客户端：codex、antigravity、gemini、claude、dsh。用 - 从标准输入读取 UTF-8 正文。
 默认共享黑板：~/.wuyu-workstation/mailbox（可用 --store 覆盖）。
 """
 
@@ -29,6 +32,8 @@ private struct Summary: Encodable {
     let to: Client
     let subject: String
     let replyTo: UUID?
+    let parentPacketID: UUID?
+    let delivery: DeliveryRecord?
     let status: PacketStatus
 
     init(_ packet: Packet) {
@@ -39,6 +44,8 @@ private struct Summary: Encodable {
         to = packet.to
         subject = packet.subject
         replyTo = packet.replyTo
+        parentPacketID = packet.parentPacketID
+        delivery = packet.delivery
         status = packet.effectiveStatus
     }
 }
@@ -53,6 +60,7 @@ private struct ThreadSummary: Encodable {
     let messageCount: Int
     let workspacePath: String?
     let updatedAt: Date
+    let parentPacketID: UUID?
 
     init(_ thread: ConversationThread) {
         threadId = thread.id
@@ -64,12 +72,13 @@ private struct ThreadSummary: Encodable {
         messageCount = thread.messages.count
         workspacePath = thread.workspacePath
         updatedAt = thread.updatedAt
+        parentPacketID = thread.parentPacketID
     }
 }
 
 private func client(_ value: String) throws -> Client {
     guard let client = Client(rawValue: value) else {
-        throw BridgeError("客户端须为 codex、antigravity、gemini 或 claude。")
+        throw BridgeError("客户端须为 codex、antigravity、gemini、claude 或 dsh。")
     }
     return client
 }
@@ -142,6 +151,14 @@ private func runCLI(_ args: [String], store: BridgeStore) throws {
         try printJSON(store.read(packetID(args[1])))
     case ("send", 5):
         try printJSON(Summary(store.send(from: client(args[1]), to: client(args[2]), subject: args[3], body: readBody(args[4]))))
+    case ("message", 5):
+        try printJSON(Summary(store.sendMessage(in: packetID(args[1]), from: client(args[2]), to: client(args[3]), body: readBody(args[4]))))
+    case ("branch", 6):
+        try printJSON(Summary(store.send(from: client(args[2]), to: client(args[3]), subject: args[4], body: readBody(args[5]), parentPacketID: packetID(args[1]))))
+    case ("delivery", 3), ("delivery", 4):
+        let state = DeliveryRecord.State(rawValue: args[2])
+        guard args[2] == "pending" || state != nil else { throw BridgeError("送达状态须为 delivered、failed 或 pending。") }
+        try printJSON(Summary(store.recordDelivery(packetID(args[1]), state: state, detail: args.count == 4 ? args[3] : nil)))
     case ("reply", 4):
         try printJSON(Summary(store.reply(to: packetID(args[1]), from: client(args[2]), body: readBody(args[3]))))
     case ("status", 3):

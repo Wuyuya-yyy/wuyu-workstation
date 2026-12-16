@@ -1,0 +1,19 @@
+#!/bin/zsh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output="$PWD/.build/qa"
+probe="$output/WindowProbe.app"
+mkdir -p "$probe/Contents/MacOS" "$probe/Contents/Resources" "$output/views"
+cp -X Info.plist "$probe/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nightye.wuyu-tests.windowprobe' "$probe/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable WindowProbe' "$probe/Contents/Info.plist"
+cp -X Resources/*.png "$probe/Contents/Resources/"
+if [ -f "$HOME/Applications/无语工作站.app/Contents/Resources/AppIcon.icns" ]; then
+  cp -X "$HOME/Applications/无语工作站.app/Contents/Resources/AppIcon.icns" "$probe/Contents/Resources/"
+fi
+sources=(*.swift)
+sources[(i)main.swift]=()
+if [[ " $* " != *" --reuse "* ]]; then
+    xcrun swiftc -swift-version 6 -j 4 -parse-as-library -Onone "${sources[@]}" Tests/WindowProbe.swift Tests/Walkthrough.swift -o "$probe/Contents/MacOS/WindowProbe"
+fi
+"$probe/Contents/MacOS/WindowProbe" "$output/views" "$@"

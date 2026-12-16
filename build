@@ -67,6 +67,7 @@ staged_cli="$sign_stage/bridge-cli"
 iconset="$sign_stage/AppIcon.iconset"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources" "$iconset"
 cp -X "$root/Info.plist" "$staged_app/Contents/Info.plist"
+cp -X "$root"/Resources/*.png "$root/Resources/LobeIcons-LICENSE.txt" "$staged_app/Contents/Resources/"
 /usr/libexec/PlistBuddy -c "Delete :WuyuMailboxPath" "$staged_app/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :WuyuMailboxPath string $mailbox_dir" "$staged_app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :WuyuSourceDir" "$staged_app/Contents/Info.plist" 2>/dev/null || true
@@ -82,6 +83,7 @@ done
 
 # 1) Build headless standalone CLI + MCP binary
 /usr/bin/xcrun swiftc -swift-version 6 -O -DBRIDGE_CLI_ONLY \
+    "$root/RelayPlan.swift" \
     "$root/BridgeStore.swift" \
     "$root/GitContextHelper.swift" \
     "$root/MCPServer.swift" \
@@ -91,15 +93,29 @@ done
 
 # 2) Build full macOS GUI app bundle
 /usr/bin/xcrun swiftc -swift-version 6 -O \
+    "$root/RelayPlan.swift" \
     "$root/BridgeStore.swift" \
     "$root/GitContextHelper.swift" \
     "$root/MCPServer.swift" \
     "$root/WorkstationStyle.swift" \
     "$root/MarkdownView.swift" \
+    "$root/CapsuleGeometry.swift" \
     "$root/WindowStageManager.swift" \
     "$root/CodexRunner.swift" \
     "$root/ComposeView.swift" \
     "$root/SettingsView.swift" \
+    "$root/SessionTimeline.swift" \
+    "$root/LocalTranscript.swift" \
+    "$root/SessionExample.swift" \
+    "$root/SessionWorkspace.swift" \
+    "$root/ConversationPane.swift" \
+    "$root/SessionInspector.swift" \
+    "$root/TimelineRail.swift" \
+    "$root/DockActions.swift" \
+    "$root/AgentDock.swift" \
+    "$root/AgentTransport.swift" \
+    "$root/TeamRelay.swift" \
+    "$root/RelayViews.swift" \
     "$root/BridgeUI.swift" \
     "$root/main.swift" \
     -o "$staged_app/Contents/MacOS/Bridge"

@@ -1,14 +1,17 @@
 import AppKit
 import QuartzCore
+import UniformTypeIdentifiers
 import SwiftUI
 
 enum WorkstationSheet: Identifiable {
     case compose(Composer)
+    case relay(ConversationThread?)
     case settings
 
     var id: String {
         switch self {
         case .compose(let draft): "compose-\(draft.id)"
+        case .relay(let thread): "relay-\(thread?.id.uuidString ?? "new")"
         case .settings: "settings"
         }
     }
@@ -32,11 +35,55 @@ final class WorkstationModel: ObservableObject {
     let stageManager = WindowStageManager()
     let themeStore = WorkstationThemeStore()
     let codexRunner = CodexRunner()
+    let team: TeamRelay
 
-    @Published var threads: [ConversationThread] = []
-    @Published var selectedThreadID: UUID?
+    @Published var threads: [ConversationThread] = [] {
+        didSet { if !isReadOnly { rebuildWorkspace() } }
+    }
+    @Published var selectedThreadID: UUID? {
+        didSet { if oldValue != selectedThreadID { rebuildTimeline() } }
+    }
     @Published var clientFilter: Client?
-    @Published var statusScope: StatusScope = .active
+    @Published var statusScope: StatusScope = .all
+    @Published private(set) var preview: SessionPreview? {
+        didSet { rebuildWorkspace() }
+    }
+    private var openingFile: Task<Void, Never>?
+    var isReadOnly: Bool { preview != nil }
+    var isTranscript: Bool { preview?.source != nil }
+    var isReplay: Bool { preview?.source?.pathExtension.lowercased() == "wuyu" }
+    private(set) var tree = SessionTree([])
+    private(set) var timeline: SessionTimeline?
+
+    private func rebuildWorkspace() {
+        tree = SessionTree(workspaceThreads)
+        rebuildTimeline()
+    }
+
+    private func rebuildTimeline() {
+        timeline = selectedThreadID.flatMap { tree.byID[$0] }.map { SessionTimeline(root: $0, tree: tree) }
+    }
+
+    @Published var latestArrival: Packet?
+    @Published var autoHideDock = DockReveal.enabled() {
+        didSet {
+            UserDefaults.standard.set(autoHideDock, forKey: DockReveal.preferenceKey)
+            onAutoHideChanged?()
+        }
+    }
+    var reservesDesktop: Bool { isStageBarVisible && !autoHideDock }
+    @Published var compactDock = UserDefaults.standard.object(forKey: "workstation.hud.compact") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(compactDock, forKey: "workstation.hud.compact")
+            onDockStyleChanged?()
+        }
+    }
+    let navigation = SessionNavigation()
+    private var savedSelection: (UUID?, StatusScope, Client?, String)?
+    var drafts: [UUID: String] = [:]
+    @Published var launchText = ""
+    @Published var launchLead: Client = .codex
+    var workspaceThreads: [ConversationThread] { preview?.threads ?? threads }
     @Published var searchQuery = ""
     @Published var feedback: (message: String, isError: Bool)?
     @Published var stageBanner: String?
@@ -59,6 +106,12 @@ final class WorkstationModel: ObservableObject {
     var onStageBarEdgeChanged: ((StageBarEdge) -> Void)?
     var onDockGeometryChanged: (() -> Void)?
     var onToggleDockSizeHud: (() -> Void)?
+    var onDockStyleChanged: (() -> Void)?
+    var onAutoHideChanged: (() -> Void)?
+    var onDockActions: ((DockPage) -> Void)?
+    var onHideTransientDock: (() -> Void)?
+    var onToggleTimelinePanel: (() -> Void)?
+    var onNewPacket: ((Packet) -> Void)?
     var onUpdateBadge: ((Int) -> Void)?
     var activeScreenProvider: (() -> NSScreen?)?
 
@@ -68,12 +121,24 @@ final class WorkstationModel: ObservableObject {
     private var knownPacketIDs: Set<UUID> = []
     private var bannerClearTask: Task<Void, Never>?
 
-    init(store: BridgeStore) {
+    init(store: BridgeStore, transport: any AgentTransport = NativeAgentTransport()) {
         self.store = store
+        team = TeamRelay(store: store, transport: transport)
+        team.onRefresh = { [weak self] in self?.refresh() }
+        team.onFinish = { [weak self] id, info, failed in
+            guard let self else { return }
+            if self.selectedThreadID == id { self.report(info, isError: failed) }
+            self.showBanner(info)
+            if !failed { NSSound(named: .init("Glass"))?.play() }
+        }
     }
 
     func start() {
         refresh(initial: true)
+        if threads.contains(where: { $0.root.relay?.isActive == true }) {
+            team.recoverInterrupted(threads)
+            refresh(initial: true)
+        }
         let watcher = MailboxWatcher(directory: store.directory) { [weak self] in
             self?.refresh(fromWatcher: true)
         }
@@ -87,22 +152,23 @@ final class WorkstationModel: ObservableObject {
 
     var filteredThreads: [ConversationThread] {
         let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return threads.filter { thread in
+        return workspaceThreads.filter { thread in
             switch statusScope {
             case .active: if !thread.isActive { return false }
             case .archived: if thread.status != .archived { return false }
             case .all: break
             }
             if let clientFilter {
-                let matches = thread.waitingFor == clientFilter
-                    || thread.latest.to == clientFilter
-                    || thread.participants.contains(clientFilter)
+                let matches = thread.waitingFor?.group == clientFilter.group
+                    || thread.latest.to.group == clientFilter.group
+                    || thread.participants.contains { $0.group == clientFilter.group }
                 if !matches { return false }
             }
             if !needle.isEmpty {
                 let hit = thread.subject.lowercased().contains(needle)
                     || (thread.workspacePath?.lowercased().contains(needle) ?? false)
                     || thread.messages.contains { $0.body.lowercased().contains(needle) }
+                    || thread.attachedFiles.contains { $0.lowercased().contains(needle) }
                 if !hit { return false }
             }
             return true
@@ -110,12 +176,86 @@ final class WorkstationModel: ObservableObject {
     }
 
     var selectedThread: ConversationThread? {
-        filteredThreads.first { $0.id == selectedThreadID }
-            ?? threads.first { $0.id == selectedThreadID }
+        selectedThreadID.flatMap { tree.byID[$0] }
+    }
+
+    func selectThread(_ id: UUID) {
+        if isReadOnly && threads.contains(where: { $0.id == id }) { toggleExample() }
+        if !filteredThreads.contains(where: { $0.id == id }) {
+            statusScope = .all
+            clientFilter = nil
+            searchQuery = ""
+        }
+        selectedThreadID = id
+        navigation.clearJump()
+    }
+
+    func toggleExample() {
+        openingFile?.cancel()
+        if isReadOnly {
+            preview = nil
+            if let (selection, scope, filter, query) = savedSelection {
+                statusScope = scope
+                clientFilter = filter
+                searchQuery = query
+                selectedThreadID = threads.contains(where: { $0.id == selection }) ? selection : filteredThreads.first?.id
+            }
+            savedSelection = nil
+        } else {
+            present(.example)
+        }
+        feedback = nil
+        navigation.tab = .timeline
+        navigation.showInspector = !navigation.panelVisible
+        navigation.clearJump()
+    }
+
+    func present(_ source: SessionPreview) {
+        if !isReadOnly { savedSelection = (selectedThreadID, statusScope, clientFilter, searchQuery) }
+        preview = source
+        searchQuery = ""
+        clientFilter = nil
+        statusScope = .all
+        selectedThreadID = source.initialID
+        feedback = nil
+        navigation.tab = .timeline
+        navigation.showInspector = !navigation.panelVisible
+        navigation.clearJump()
+    }
+
+    func openTranscript() {
+        onShowMainWindow?()
+        let panel = NSOpenPanel()
+        panel.title = "打开本地会话记录"
+        panel.prompt = "只读打开"
+        panel.message = "选择无语工作站回放，或 Codex、Claude Code 的 JSONL 文件。只在本机查看，不写入共享黑板。"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = ["wuyu", "jsonl", "ndjson"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        readTranscript(url)
+    }
+
+    func readTranscript(_ url: URL) {
+        openingFile?.cancel()
+        let parse = Task.detached(priority: .userInitiated) { try LocalTranscript.open(url) }
+        openingFile = Task { [weak self] in
+            do {
+                let source = try await withTaskCancellationHandler(operation: { try await parse.value }, onCancel: { parse.cancel() })
+                guard !Task.isCancelled, let self else { return }
+                self.present(source)
+                if source.omittedLargeLines > 0 {
+                    self.report("已略过 \(source.omittedLargeLines) 条超过 4 MiB 的记录。")
+                }
+            } catch {
+                if !Task.isCancelled { self?.report(error.localizedDescription, isError: true) }
+            }
+        }
     }
 
     var activePendingThread: ConversationThread? {
-        threads.first { $0.isActive }
+        if !isReadOnly, let selectedThread, selectedThread.isActive, selectedThread.root.relay == nil { return selectedThread }
+        return threads.first { $0.isActive && $0.root.relay == nil }
     }
 
     var totalPendingCount: Int {
@@ -131,15 +271,21 @@ final class WorkstationModel: ObservableObject {
             let loaded = try store.threads(includeArchived: true)
             let newIDs = Set(loaded.flatMap { $0.messages.map(\.id) })
 
-            if fromWatcher && !initial {
+            if !initial {
                 let added = newIDs.subtracting(knownPacketIDs)
                 if !added.isEmpty,
                    let newest = loaded.flatMap(\.messages)
                     .filter({ added.contains($0.id) })
                     .sorted(by: { $0.createdAt > $1.createdAt })
                     .first {
-                    showBanner("收到 \(newest.from.label) → \(newest.to.label)：\(newest.subject)")
-                    NSSound(named: .init("Glass"))?.play()
+                    if newest.relayRecord == nil || newest.relayRecord?.target != nil {
+                        latestArrival = newest
+                        onNewPacket?(newest)
+                    }
+                    if fromWatcher {
+                        showBanner("收到 \(newest.senderLabel) → \(newest.recipientLabel)：\(newest.subject)")
+                        NSSound(named: .init("Glass"))?.play()
+                    }
                 }
             }
 
@@ -160,35 +306,65 @@ final class WorkstationModel: ObservableObject {
     }
 
     func saveCompose(_ payload: ComposePayload, draft: Composer) throws {
+        guard !isReadOnly else { throw BridgeError("示例只供查看，请返回自己的会话。") }
         let saved: Packet
         switch draft {
-        case .workflow(let tpl):
+        case .workflow(_, let parent):
             let steps = payload.template.makeSteps()
             saved = try store.send(
                 from: payload.from, to: payload.to, subject: payload.subject, body: payload.body,
                 workspacePath: payload.workspacePath,
                 attachedFiles: payload.attachedFiles.isEmpty ? nil : payload.attachedFiles,
                 gitDiffSummary: payload.gitDiffSummary,
-                templateId: tpl == .custom ? nil : tpl.rawValue,
-                workflowSteps: steps.isEmpty ? nil : steps
+                templateId: payload.template == .custom ? nil : payload.template.rawValue,
+                workflowSteps: steps.isEmpty ? nil : steps,
+                parentPacketID: parent?.id, author: .user
             )
-        case .reply(let thread):
+        case .reply(let thread, let original):
             saved = try store.reply(
-                to: thread.latest.id, from: payload.from, body: payload.body,
+                to: (original ?? thread.latest).id, from: payload.from, body: payload.body,
                 nextTo: payload.nextTo, markDone: payload.markDone,
                 workspacePath: payload.workspacePath,
                 attachedFiles: payload.attachedFiles.isEmpty ? nil : payload.attachedFiles
             )
+        case .exchange(let thread):
+            saved = try store.sendMessage(in: thread.id, from: payload.from, to: payload.to, body: payload.body)
         }
 
         sheet = nil
         refresh()
-        selectedThreadID = saved.effectiveThreadId
-        report("已保存到无语黑板，当前等待 \(saved.to.label)。")
+        selectThread(saved.effectiveThreadId)
+        report(selectedThread?.isActive == false ? "回执已保存，会话已完成。" : "已写入本地黑板，等待 \(saved.to.label) 回复。")
 
-        if payload.launchSplitAfterSave, let thread = threads.first(where: { $0.id == saved.effectiveThreadId }) {
+        if payload.launchSplitAfterSave, let thread = threads.first(where: { $0.id == saved.effectiveThreadId }), thread.isActive {
             dispatchThread(thread, splitWithSender: true)
         }
+    }
+
+    func addQuestion(_ body: String, in thread: ConversationThread, to recipient: Client) throws {
+        guard !isReadOnly else { throw BridgeError("示例只供查看。") }
+        let sender = thread.root.from == recipient ? thread.root.to : thread.root.from
+        let saved = try store.sendMessage(in: thread.id, from: sender, to: recipient, body: body, author: .user)
+        refresh()
+        selectThread(saved.effectiveThreadId)
+        report("已写入黑板。用「接力」打开 \(recipient.label)，由你确认发送。")
+    }
+
+    func delivery(_ packet: Packet, state: DeliveryRecord.State?, detail: String? = nil) {
+        guard !isReadOnly else { return }
+        do {
+            try store.recordDelivery(packet.id, state: state, detail: detail)
+            refresh()
+            report(state == nil ? "已清除投递标记。" : "已记录投递结果。")
+        } catch { report(error.localizedDescription, isError: true) }
+    }
+
+    func openBranch(_ packet: Packet, in thread: ConversationThread) {
+        guard !isReadOnly else { return }
+        var source = packet
+        source.workspacePath = packet.workspacePath ?? thread.workspacePath
+        onShowMainWindow?()
+        sheet = .compose(.workflow(.custom, parent: source))
     }
 
     func quickCaptureClipboardReply(for thread: ConversationThread) {
@@ -202,10 +378,10 @@ final class WorkstationModel: ObservableObject {
         do {
             let reply = try store.reply(to: thread.latest.id, from: responder, body: pasted)
             refresh()
-            selectedThreadID = reply.effectiveThreadId
+            selectThread(reply.effectiveThreadId)
             let nextClient = threads.first(where: { $0.id == reply.effectiveThreadId })?.waitingFor
             if let nextClient, nextClient.supportsLocalMCP {
-                _ = copy(makeShortMCPPrompt(subject: thread.subject, target: nextClient))
+                _ = copy(makeShortMCPPrompt(packet: reply, target: nextClient))
                 report("已从剪贴板存入 \(responder.label) 回执，并已复制 \(nextClient.label) 接力指令。")
                 showBanner("已存 \(responder.label) 回执 → 接力指令已入剪贴板")
             } else {
@@ -218,19 +394,28 @@ final class WorkstationModel: ObservableObject {
     }
 
     func runCodexAutonomously(for thread: ConversationThread, sandbox: CodexSandboxMode) {
+        guard !isReadOnly, thread.waitingFor == .codex else {
+            report("当前会话没有等待 Codex 的交接。", isError: true)
+            return
+        }
         selectedThreadID = thread.id
-        showBanner("⚡ 正在后台直跑 Codex（\(sandbox.label)）…")
+        showBanner("正在运行 Codex（\(sandbox.label)）…")
         report("正在运行本地 Codex（\(sandbox.label)），结果将自动写入当前线程…")
         codexRunner.run(thread: thread, sandbox: sandbox, store: store) { [weak self] result in
             guard let self else { return }
             self.refresh()
             switch result {
             case .success(let saved):
-                self.selectedThreadID = saved.effectiveThreadId
-                self.report("⚡ Codex 自动执行完成，回执已写入当前线程。")
+                if !self.isReadOnly && self.selectedThreadID == saved.effectiveThreadId {
+                    self.report("Codex 已完成，回执已写入会话。")
+                }
                 self.showBanner("⚡ Codex 已完成并写入回执：\(thread.subject)")
                 NSSound(named: .init("Glass"))?.play()
             case .failure(let error):
+                if error is CancellationError {
+                    self.report("已停止 Codex，未写入回执。")
+                    return
+                }
                 self.report(error.localizedDescription, isError: true)
                 self.showBanner("Codex 执行失败：\(error.localizedDescription)")
             }
@@ -244,7 +429,7 @@ final class WorkstationModel: ObservableObject {
         """
         guard copy(prompt) else { return }
         onHideMainWindow?()
-        stageManager.focusSingle(.antigravity, edge: stageBarEdge, on: activeScreen, reserveBar: isStageBarVisible, afterPlace: { [weak self] in
+        stageManager.focusSingle(.antigravity, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
             self?.onRaiseStageBar?()
         }) { [weak self] msg, isErr in
             self?.report(isErr ? msg : "已复制全自动 /wuyu-flow 指令并切到 Antigravity，粘贴回车后即可全程零传声筒并在工作台看实时直播。", isError: isErr)
@@ -256,9 +441,19 @@ final class WorkstationModel: ObservableObject {
         let target = thread.waitingFor ?? thread.latest.to
         let sender = thread.latest.from == target ? (thread.root.from == target ? .codex : thread.root.from) : thread.latest.from
 
+        guard target.resolvedAppURL() != nil || stageManager.runningApplication(for: target) != nil else {
+            let reason = "未找到 \(target.label) 客户端，请在设置中绑定应用。"
+            if thread.latest.delivery?.state != .delivered && thread.latest.to == target {
+                delivery(thread.latest, state: .failed, detail: reason)
+            }
+            report(reason, isError: true)
+            showBanner(reason)
+            return
+        }
+
         let copiedDescription: String
         if target.supportsLocalMCP {
-            guard copy(makeShortMCPPrompt(subject: thread.subject, target: target)) else { return }
+            guard copy(makeShortMCPPrompt(packet: thread.latest, target: target)) else { return }
             copiedDescription = "极简 MCP 接力指令"
         } else {
             let packed = GitContextHelper.packGeminiContext(packet: thread.latest, thread: thread)
@@ -270,14 +465,14 @@ final class WorkstationModel: ObservableObject {
 
         onHideMainWindow?()
         if splitWithSender && sender != target {
-            stageManager.applySplitTwo(sender, target, ratio: 0.50, edge: stageBarEdge, on: activeScreen, reserveBar: isStageBarVisible, afterPlace: { [weak self] in
+            stageManager.applySplitTwo(sender, target, ratio: 0.50, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
                 self?.onRaiseStageBar?()
             }) { [weak self] msg, isErr in
                 self?.report(isErr ? msg : "已复制\(copiedDescription)，\(msg)", isError: isErr)
                 self?.showBanner(isErr ? msg : "已复制\(copiedDescription) → \(sender.shortLabel) | \(target.shortLabel)")
             }
         } else {
-            stageManager.focusSingle(target, edge: stageBarEdge, on: activeScreen, reserveBar: isStageBarVisible, afterPlace: { [weak self] in
+            stageManager.focusSingle(target, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
                 self?.onRaiseStageBar?()
             }) { [weak self] msg, isErr in
                 self?.report(isErr ? msg : "已复制\(copiedDescription)，\(msg)", isError: isErr)
@@ -288,7 +483,8 @@ final class WorkstationModel: ObservableObject {
 
     func focusTab(_ client: Client) {
         onHideMainWindow?()
-        stageManager.focusSingle(client, edge: stageBarEdge, on: activeScreen, reserveBar: isStageBarVisible, afterPlace: { [weak self] in
+        if autoHideDock { onHideTransientDock?() }
+        stageManager.focusSingle(client, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
             self?.onRaiseStageBar?()
         }) { [weak self] msg, isErr in
             self?.report(msg, isError: isErr)
@@ -301,7 +497,7 @@ final class WorkstationModel: ObservableObject {
             stageManager.requestAccessibilityPermission()
         }
         onHideMainWindow?()
-        stageManager.applySplitTwo(left, right, ratio: ratio, edge: stageBarEdge, on: activeScreen, reserveBar: isStageBarVisible, afterPlace: { [weak self] in
+        stageManager.applySplitTwo(left, right, ratio: ratio, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
             self?.onRaiseStageBar?()
         }) { [weak self] msg, isErr in
             self?.report(msg, isError: isErr)
@@ -314,7 +510,7 @@ final class WorkstationModel: ObservableObject {
             stageManager.requestAccessibilityPermission()
         }
         onHideMainWindow?()
-        stageManager.applySplitThree(primary, topRight, bottomRight, edge: stageBarEdge, on: activeScreen, reserveBar: isStageBarVisible, afterPlace: { [weak self] in
+        stageManager.applySplitThree(primary, topRight, bottomRight, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
             self?.onRaiseStageBar?()
         }) { [weak self] msg, isErr in
             self?.report(msg, isError: isErr)
@@ -343,14 +539,79 @@ final class WorkstationModel: ObservableObject {
         }
     }
 
+    func openRelay(_ existing: ConversationThread? = nil) {
+        if isReadOnly {
+            guard existing == nil else { return }
+            toggleExample()
+        }
+        onShowMainWindow?()
+        sheet = .relay(existing)
+    }
+
+    func startRelay(_ draft: RelayDraft, existing: ConversationThread?) throws {
+        guard !isReadOnly else { throw BridgeError("只读预览不能发起任务。") }
+        let plan = draft.plan
+        let path = draft.workspace ?? existing?.workspacePath
+        try plan.validate(workspace: path)
+        if plan.includeFiles { _ = try TeamRelay.materials(plan: plan) }
+        let thread: ConversationThread
+        if let existing {
+            guard codexRunner.runningThreadID != existing.id, team.live[existing.id] == nil else {
+                throw BridgeError("当前会话已有运行中的任务。")
+            }
+            let latest = try store.readThread(existing.id)
+            guard latest.latest.id == existing.latest.id && latest.status != .archived else {
+                throw BridgeError("会话已更新，请返回查看后再启动。")
+            }
+            if draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                thread = existing
+            } else {
+                let sender = plan.participants.first(where: { $0 != plan.lead }) ?? existing.root.from
+                let saved = try store.sendMessage(in: existing.id, from: sender, to: plan.lead, body: draft.body, author: .user)
+                thread = try store.readThread(saved.id)
+                drafts[existing.id] = nil
+            }
+        } else {
+            guard let origin = plan.participants.first(where: { $0 != plan.lead }) else {
+                throw BridgeError("请至少选择两位成员。")
+            }
+            let saved = try store.send(from: origin, to: plan.lead, subject: draft.title,
+                                       body: draft.body, workspacePath: path, attachedFiles: plan.sharedPaths, templateId: "team", author: .user)
+            thread = try store.readThread(saved.id)
+        }
+        try team.start(thread: thread, plan: plan)
+        if existing == nil { launchText = ""; launchLead = .codex }
+        sheet = nil
+        selectThread(thread.id)
+        navigation.tab = .timeline
+        navigation.showInspector = !navigation.panelVisible
+        feedback = nil
+    }
+
+    func resumeRelay(_ thread: ConversationThread) {
+        guard !isReadOnly, let saved = thread.root.relay else { return }
+        do {
+            try team.start(thread: thread, plan: saved.plan, resume: true)
+            feedback = nil
+        } catch { report(error.localizedDescription, isError: true) }
+    }
+
     func openCompose(_ template: WorkflowTemplate = .implementReviewFix) {
+        if isReadOnly { toggleExample() }
         onShowMainWindow?()
         sheet = .compose(.workflow(template))
     }
 
-    func openReply(_ thread: ConversationThread) {
+    func openReply(_ thread: ConversationThread, to original: Packet? = nil) {
+        guard !isReadOnly else { return }
         onShowMainWindow?()
-        sheet = .compose(.reply(thread))
+        sheet = .compose(.reply(thread, to: original))
+    }
+
+    func openExchange(_ thread: ConversationThread) {
+        guard !isReadOnly else { return }
+        onShowMainWindow?()
+        sheet = .compose(.exchange(thread))
     }
 
     func openSettings() {
@@ -414,26 +675,33 @@ final class WorkstationModel: ObservableObject {
         }
     }
 
-    private func makeShortMCPPrompt(subject: String, target: Client) -> String {
-        "请调用 MCP 工具 wuyu_get_current（client=\"\(target.rawValue)\"）读取无语工作站当前待办「\(subject)」，按要求完成本阶段后调用 wuyu_submit_reply 写回执。"
+    private func makeShortMCPPrompt(packet: Packet, target: Client) -> String {
+        let id = packet.id.uuidString
+        return "请调用 wuyu_read_thread(id=\"\(id)\") 读取指定交接。若可用，读取成功后用 wuyu_set_delivery(id=\"\(id)\", state=\"delivered\") 确认收到。按本次授权完成本阶段，再用 wuyu_submit_reply(id=\"\(id)\", from=\"\(target.rawValue)\", body=实际结果) 回执。"
     }
 }
 
 // MARK: - Floating Mac Liquid-Glass 4-Edge Dock Bar
 
-private struct StageBarView: View {
+struct StageBarView: View {
     @ObservedObject var model: WorkstationModel
     @ObservedObject var stage: WindowStageManager
     @ObservedObject var themeStore: WorkstationThemeStore
     @Environment(\.colorScheme) private var scheme
-    @Namespace private var tabNamespace
     @State private var hoveredClient: Client?
-    @State private var hoveredUtility: String?
 
     private var palette: WorkstationPalette { themeStore.palette(for: scheme) }
     private var isVertical: Bool { model.stageBarEdge.isVertical }
 
     var body: some View {
+        if model.compactDock {
+            AgentDock(model: model, stage: stage, vertical: isVertical)
+        } else {
+            fullBar
+        }
+    }
+
+    private var fullBar: some View {
         GeometryReader { geo in
             let liveW = max(56, geo.size.width)
             let liveH = max(40, geo.size.height)
@@ -441,7 +709,7 @@ private struct StageBarView: View {
                 if isVertical {
                     verticalRail(width: liveW, height: liveH)
                 } else {
-                    horizontalBar(height: liveH)
+                    horizontalBar(width: liveW, height: liveH)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -477,458 +745,155 @@ private struct StageBarView: View {
         .environment(\.workstationTextScale, 1)
     }
 
-    // MARK: Horizontal Dock Bar (Top / Bottom — Live Resizable)
-
-    private func horizontalBar(height: CGFloat) -> some View {
-        let hScale = min(1.22, max(0.90, height / 46.0))
-        let btnSize = max(26, round(28 * hScale))
-        return HStack(spacing: 8) {
-            Button { model.onToggleMainWindow?() } label: {
-                HStack(spacing: 6) {
-                    Image(nsImage: NSApplication.shared.applicationIconImage)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: round(22 * hScale), height: round(22 * hScale))
-                    Text("无语")
-                        .font(.system(size: round(12.5 * hScale), weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: round(30 * hScale))
-                .background(
-                    model.isMainWindowVisible ? palette.accentWash : palette.hover.opacity(0.55),
-                    in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                )
-                .scaleEffect(hoveredUtility == "brand" ? 1.03 : 1.0)
-            }
-            .buttonStyle(.plain)
-            .onHover { h in withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) { hoveredUtility = h ? "brand" : nil } }
-            .help("展开 / 收起无语工作台面板（⌘\\）")
-
+    // The long and short forms use the same action set. The frame decides whether
+    // to show labels, secondary shortcuts, the task summary and status counts.
+    private func horizontalBar(width: CGFloat, height: CGFloat) -> some View {
+        let compact = width < 920
+        let more = width >= 1130
+        let tool = min(38, max(28, height - 12))
+        let tabWidth: CGFloat = compact ? max(tool + 4, 42) : (more ? 111 : 93)
+        let tile = min(height - 8, 49)
+        return HStack(spacing: compact ? 5 : 8) {
+            homeButton(width: compact ? 45 : 85, height: tile, title: compact ? nil : "无语")
             barDividerHorizontal
-
-            HStack(spacing: 3) {
-                ForEach(Client.allCases) { client in horizontalClientTab(client, hScale: hScale) }
+            ForEach(Client.groups) { client in
+                clientTab(client, width: tabWidth, height: tile, labels: !compact, stacked: false)
             }
-            .padding(2.5)
-            .background(palette.field.opacity(0.55), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
-
             barDividerHorizontal
-
-            HStack(spacing: 4) {
-                splitPresetButton("Codex | AGY", active: stage.activeLayout == .splitTwo(.codex, .antigravity, 0.50), hScale: hScale) {
-                    model.applySplit(.codex, .antigravity, ratio: 0.50)
-                }
-                splitPresetButton("Codex | Gem", active: stage.activeLayout == .splitTwo(.codex, .gemini, 0.54), hScale: hScale) {
-                    model.applySplit(.codex, .gemini, ratio: 0.54)
-                }
-                splitOverflowMenu(width: btnSize, height: btnSize, iconSize: round(12 * hScale), wideLabel: nil)
-
-                if !stage.isAccessibilityTrusted {
-                    Button { stage.requestAccessibilityPermission() } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "lock.shield").font(.system(size: 10.5, weight: .semibold))
-                            Text("授权分屏").font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                        .background(palette.warningWash, in: Capsule())
-                        .overlay { Capsule().strokeBorder(palette.warning.opacity(0.5)) }
-                    }
-                    .buttonStyle(.plain)
-                    .help("打开「设备控制和数据访问」，移除旧条目后拖入 ~/Applications/无语工作站.app")
+            splitOverflowMenu(width: tool, height: tool, iconSize: 14, wideLabel: nil)
+            if more {
+                dockAction("rectangle.split.2x1", "双拼", width: 66, height: tool, expanded: true) {
+                    model.applySplit(.codex, .antigravity)
                 }
             }
-
-            Spacer(minLength: 6)
-
-            if let banner = model.stageBanner {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles").font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.accent)
-                    Text(banner).font(.system(size: 11.5, weight: .medium)).foregroundStyle(palette.ink).lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: round(28 * hScale))
-                .background(palette.accentWash, in: Capsule())
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
-            } else if let active = model.activePendingThread {
+            Spacer(minLength: 0)
+            if let banner = model.stageBanner, width >= 1024 {
+                Text(banner).font(.system(size: 11.5)).lineLimit(1).foregroundStyle(palette.muted)
+            } else if let waiting = model.activePendingThread, width >= 1024 {
                 HStack(spacing: 6) {
                     Button {
-                        model.selectedThreadID = active.id
+                        model.selectThread(waiting.id)
                         model.onShowMainWindow?()
                     } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(palette.clientColor(active.waitingFor)).frame(width: 7, height: 7)
-                            Text("待 \(active.waitingFor?.shortLabel ?? "") · \(active.subject)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                                .frame(maxWidth: 210, alignment: .leading)
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { model.dispatchThread(active, splitWithSender: true) } label: {
-                        Text("接力")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(palette.accentText)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(palette.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { model.quickCaptureClipboardReply(for: active) } label: {
-                        Image(systemName: "clipboard")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .frame(width: 22, height: 22)
-                            .background(palette.surface, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("从剪贴板一键保存为当前任务回执")
-                }
-                .padding(.leading, 9).padding(.trailing, 5)
-                .frame(height: round(30 * hScale))
-                .background(palette.surface.opacity(0.88), in: Capsule())
-                .overlay { Capsule().strokeBorder(palette.line) }
+                        Text(waiting.subject).font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.muted).lineLimit(1).truncationMode(.middle)
+                    }.buttonStyle(.plain)
+                    ControlGlyph("arrow.triangle.2.circlepath", "自动接力", size: 13) { model.openRelay(waiting) }
+                    ControlGlyph("clipboard", "存入剪贴板回执", size: 13) { model.quickCaptureClipboardReply(for: waiting) }
+                }.frame(maxWidth: 275)
             }
-
-            HStack(spacing: 4) {
-                newWorkflowIconButton(width: btnSize, height: btnSize, iconSize: round(12 * hScale), wideTitle: nil)
-                themeQuickMenu(width: btnSize, height: btnSize, iconSize: round(12 * hScale), wideTitle: nil)
-                dockEdgeMenu(width: btnSize, height: btnSize, iconSize: round(12 * hScale), wideTitle: nil)
-                toggleMainWindowIconButton(size: btnSize)
-                settingsIconButton(width: btnSize, height: btnSize, iconSize: round(12 * hScale), wideTitle: nil)
-                collapseBarIconButton(width: max(22, btnSize - 4), height: btnSize, iconSize: round(11 * hScale))
-            }
-        }
-        .padding(.horizontal, 10)
+            Spacer(minLength: 0)
+            dockAction("plus", "自动协作", width: compact ? tool : 90, height: tool, expanded: !compact, primary: true) { model.openRelay() }
+            themeQuickMenu(width: tool, height: tool, iconSize: 14, wideTitle: nil)
+            dockEdgeMenu(width: tool, height: tool, iconSize: 13, wideTitle: nil)
+            settingsIconButton(width: tool, height: tool, iconSize: 14, wideTitle: nil)
+            collapseBarIconButton(width: tool, height: tool, iconSize: 11)
+        }.padding(.horizontal, 11).frame(width: width, height: height)
     }
-
-    // MARK: Vertical Mac Dock Rail (Left / Right — Live Drag-Resizable & Auto Wide-Mode)
 
     private func verticalRail(width: CGFloat, height: CGFloat) -> some View {
-        let isWide = width >= 112
-        let scale = min(1.30, max(0.82, width / 74.0))
-        let innerW = max(40, floor(width - 16))
-        let tileH = isWide ? max(36, round(38 * min(1.15, scale))) : max(40, round(46 * scale))
-        let utilH = isWide ? 30.0 : max(28, round(30 * scale))
-        let iconSz = isWide ? 14.0 : max(12.5, round(15 * scale))
-        let vSpacing = max(4, min(10, round((height - 460) / 36)))
-
-        return VStack(spacing: vSpacing) {
-            // Brand / Toggle Main Workstation
-            Button { model.onToggleMainWindow?() } label: {
-                Group {
-                    if isWide {
-                        HStack(spacing: 8) {
-                            Image(nsImage: NSApplication.shared.applicationIconImage)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 26, height: 26)
-                            Text("无语工作站")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(width: innerW, height: 38)
-                    } else {
-                        Image(nsImage: NSApplication.shared.applicationIconImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: round(32 * scale), height: round(32 * scale))
-                            .frame(width: innerW, height: max(38, round(42 * scale)))
-                    }
-                }
-                .background(
-                    model.isMainWindowVisible ? palette.accentWash : .clear,
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                )
-                .scaleEffect(hoveredUtility == "brand" ? 1.04 : 1.0)
+        let wide = width >= 118
+        let inner = max(38, width - 16)
+        let compact = height < 503
+        let tall = height >= 630
+        let roomy = height >= 790
+        let gap: CGFloat = compact ? 4 : (tall ? 8 : 6)
+        let extras = tall ? 4 : (compact ? 0 : 2)
+        let utility: CGFloat = compact ? 29 : tall ? 35 : 32
+        let home: CGFloat = compact ? 35 : 43
+        let reserved = 22 + home + CGFloat(4 + extras) * utility + CGFloat(9 + extras) * gap + 6
+        let perClient = min(wide ? 57 : (roomy ? 72 : 61), max(30, floor((height - reserved) / 4)))
+        let showNames = wide || (inner >= 48 && perClient >= 52)
+        return VStack(spacing: gap) {
+            homeButton(width: inner, height: home, title: wide ? "无语" : nil)
+            Rectangle().fill(palette.line).frame(width: inner - 6, height: 1)
+            ForEach(Client.groups) { client in
+                clientTab(client, width: inner, height: perClient, labels: showNames, stacked: !wide)
             }
-            .buttonStyle(.plain)
-            .onHover { h in withAnimation(.spring(response: 0.22, dampingFraction: 0.7)) { hoveredUtility = h ? "brand" : nil } }
-            .help("展开 / 收起无语工作台面板（⌘\\）· 拖动边缘可自由调整宽度和长度")
-
-            Rectangle().fill(palette.line).frame(width: max(28, innerW - 10), height: 1)
-
-            // 4 Client Tabs
-            VStack(spacing: max(4, vSpacing - 1)) {
-                ForEach(Client.allCases) { client in
-                    verticalClientTab(client, width: innerW, height: tileH, scale: scale, isWide: isWide)
-                }
+            Rectangle().fill(palette.line).frame(width: inner - 6, height: 1)
+            dockAction("plus", "自动协作", width: inner, height: utility, expanded: wide, primary: true) { model.openRelay() }
+            splitOverflowMenu(width: inner, height: utility, iconSize: 14, wideLabel: wide ? "窗口分屏" : nil)
+            if tall {
+                dockAction("rectangle.split.2x1", "双拼", width: inner, height: utility, expanded: wide) { model.applySplit(.codex, .antigravity) }
+                dockAction("macwindow.on.rectangle", "时间线", width: inner, height: utility, expanded: wide) { model.onToggleTimelinePanel?() }
             }
-
-            Rectangle().fill(palette.line).frame(width: max(28, innerW - 10), height: 1)
-
-            // Quick Split Controls
-            VStack(spacing: 5) {
-                Button { model.applySplit(.codex, .antigravity, ratio: 0.50) } label: {
-                    Group {
-                        if isWide {
-                            HStack(spacing: 7) {
-                                Image(systemName: "rectangle.split.2x1").font(.system(size: 13, weight: .medium))
-                                Text("Codex | AGY").font(.system(size: 11.5, weight: .medium)).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 9)
-                        } else {
-                            VStack(spacing: 2) {
-                                Image(systemName: "rectangle.split.2x1").font(.system(size: iconSz, weight: .medium))
-                                Text("双拼").font(.system(size: max(9, round(9.5 * scale)), weight: .medium))
-                            }
-                        }
-                    }
-                    .foregroundStyle(stage.activeLayout == .splitTwo(.codex, .antigravity, 0.50) ? palette.accent : palette.muted)
-                    .frame(width: innerW, height: isWide ? 34 : max(36, round(38 * scale)))
-                    .background(
-                        stage.activeLayout == .splitTwo(.codex, .antigravity, 0.50) ? palette.accentWash : palette.surface.opacity(0.68),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(stage.activeLayout == .splitTwo(.codex, .antigravity, 0.50) ? palette.accent.opacity(0.55) : palette.line)
-                    }
-                }
-                .buttonStyle(.plain)
-                .help("一键双拼：Codex | Antigravity")
-
-                splitOverflowMenu(width: innerW, height: utilH, iconSize: iconSz, wideLabel: isWide ? "更多分屏" : nil)
+            if roomy, let waiting = model.activePendingThread {
+                dockAction("arrow.triangle.2.circlepath", "接力", width: inner, height: utility, expanded: wide) { model.openRelay(waiting) }
             }
-
-            if let active = model.activePendingThread {
-                Button {
-                    model.selectedThreadID = active.id
-                    model.onShowMainWindow?()
-                } label: {
-                    Group {
-                        if isWide {
-                            HStack(spacing: 6) {
-                                Circle().fill(palette.clientColor(active.waitingFor)).frame(width: 7, height: 7)
-                                Text(active.subject).font(.system(size: 11, weight: .medium)).foregroundStyle(palette.ink).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 9)
-                        } else {
-                            VStack(spacing: 2) {
-                                Circle().fill(palette.clientColor(active.waitingFor)).frame(width: 7, height: 7)
-                                Text("待办").font(.system(size: max(9, round(9.5 * scale)), weight: .semibold)).foregroundStyle(palette.ink)
-                            }
-                        }
-                    }
-                    .frame(width: innerW, height: isWide ? 32 : max(32, round(34 * scale)))
-                    .background(palette.surface.opacity(0.82), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.line) }
-                }
-                .buttonStyle(.plain)
-                .help("当前待办：\(active.subject)")
+            Spacer(minLength: 0)
+            if !compact {
+                themeQuickMenu(width: inner, height: utility, iconSize: 14, wideTitle: wide ? "主题" : nil)
+                dockEdgeMenu(width: inner, height: utility, iconSize: 14, wideTitle: wide ? "停靠" : nil)
             }
-
-            Spacer(minLength: 2)
-
-            if !stage.isAccessibilityTrusted {
-                Button { stage.requestAccessibilityPermission() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "lock.shield.fill").font(.system(size: 12))
-                        if isWide { Text("授权分屏").font(.system(size: 11, weight: .semibold)) }
-                    }
-                    .foregroundStyle(palette.warning)
-                    .frame(width: innerW, height: utilH)
-                    .background(palette.warningWash, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("点击打开系统设置授权分屏权限")
-            }
-
-            Rectangle().fill(palette.line).frame(width: max(28, innerW - 10), height: 1)
-
-            // Bottom Utility Controls (Uniform pill sizing & alignment!)
-            VStack(spacing: 5) {
-                newWorkflowIconButton(width: innerW, height: utilH, iconSize: iconSz, wideTitle: isWide ? "新建协同" : nil)
-                if isWide {
-                    HStack(spacing: 5) {
-                        let subW = floor((innerW - 10) / 3)
-                        themeQuickMenu(width: subW, height: utilH, iconSize: 13, wideTitle: nil)
-                        dockEdgeMenu(width: subW, height: utilH, iconSize: 13, wideTitle: nil)
-                        settingsIconButton(width: subW, height: utilH, iconSize: 13, wideTitle: nil)
-                    }
-                } else {
-                    themeQuickMenu(width: innerW, height: utilH, iconSize: iconSz, wideTitle: nil)
-                    dockEdgeMenu(width: innerW, height: utilH, iconSize: iconSz, wideTitle: nil)
-                    settingsIconButton(width: innerW, height: utilH, iconSize: iconSz, wideTitle: nil)
-                }
-                collapseBarIconButton(width: innerW, height: max(22, utilH - 6), iconSize: 11)
-            }
+            settingsIconButton(width: inner, height: utility, iconSize: 14, wideTitle: wide ? "设置" : nil)
+            collapseBarIconButton(width: inner, height: utility, iconSize: 11)
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 8)
+        .padding(.vertical, 9).frame(width: width, height: height)
     }
 
-    // MARK: Shared Interactive Controls
+    private func homeButton(width: CGFloat, height: CGFloat, title: String?) -> some View {
+        Button { model.onToggleMainWindow?() } label: {
+            HStack(spacing: 6) {
+                StationBadge(size: min(31, height - 4))
+                if let title { Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.ink) }
+            }.frame(width: width, height: height)
+                .background(model.isMainWindowVisible ? palette.hover : .clear, in: RoundedRectangle(cornerRadius: 9))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("展开或收起工作台，右键查看更多操作")
+    }
 
-    private func horizontalClientTab(_ client: Client, hScale: CGFloat) -> some View {
-        let isActive = stage.activeLayout == .single(client)
-        let isInSplit = stage.activeLayout?.involvedClients.contains(client) ?? false
-        let running = stage.runningClients.contains(client)
-        let waiting = model.waitingCount(for: client)
-        let hovered = hoveredClient == client
-
+    private func clientTab(_ client: Client, width: CGFloat, height: CGFloat, labels: Bool, stacked: Bool) -> some View {
+        let active = stage.activeLayout?.involvedClients.contains { $0.group == client } == true
+        let jobs = model.threads.filter { $0.isActive && $0.waitingFor?.group == client }
+        let running = stage.runningClients.contains { $0.group == client }
+        let over = hoveredClient == client
+        let size = min(stacked ? 38 : 32, width - 6, height - (labels && stacked ? 19 : 6))
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 6))
         return Button { model.focusTab(client) } label: {
-            HStack(spacing: 5) {
-                ClientGlyph(client: client, size: round(13 * hScale))
-                    .foregroundStyle(isActive || isInSplit || hovered ? palette.clientColor(client) : palette.muted)
-                Text(client.shortLabel)
-                    .font(.system(size: round(11.5 * hScale), weight: isActive ? .semibold : .medium))
-                    .foregroundStyle(isActive || hovered ? palette.ink : palette.muted)
-                if waiting > 0 {
-                    Text("\(waiting)")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(palette.clientColor(client), in: Capsule())
-                } else if running {
-                    Circle().fill(palette.success.opacity(0.9)).frame(width: 5, height: 5)
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(height: round(27 * hScale))
-            .background {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        .fill(palette.clientWash(client))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                .strokeBorder(palette.clientColor(client).opacity(0.6), lineWidth: 1)
+            layout {
+                AgentAvatar(client: client, diameter: size, active: active || over)
+                    .overlay(alignment: .topTrailing) {
+                        if running || !jobs.isEmpty {
+                            Circle().fill(jobs.isEmpty ? palette.success : palette.accent)
+                                .frame(width: 7, height: 7).overlay(Circle().stroke(palette.sidebar, lineWidth: 1.1))
                         }
-                        .matchedGeometryEffect(id: "activeClientTab", in: tabNamespace)
-                } else if isInSplit || hovered {
-                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        .fill(palette.hover.opacity(isInSplit ? 0.78 : 0.55))
+                    }
+                if labels {
+                    Text(client.groupShortName).font(.system(size: stacked ? 10 : 11.5, weight: active ? .semibold : .medium))
+                        .lineLimit(1).minimumScaleFactor(0.90)
+                        .foregroundStyle(active || over ? palette.ink : palette.muted)
+                    if !stacked && width >= 107 { Spacer(minLength: 0) }
                 }
             }
-            .scaleEffect(hovered ? 1.04 : 1.0)
+            .padding(.horizontal, labels && !stacked && width >= 107 ? 9 : 0)
+            .frame(width: width, height: height)
+            .background(active || over ? palette.hover : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { h in withAnimation(.spring(response: 0.22, dampingFraction: 0.70)) { hoveredClient = h ? client : nil } }
-        .help("切到 \(client.label) 单页（\(client.roleHint)）")
-    }
-
-    private func verticalClientTab(_ client: Client, width: CGFloat, height: CGFloat, scale: CGFloat, isWide: Bool) -> some View {
-        let isActive = stage.activeLayout == .single(client)
-        let isInSplit = stage.activeLayout?.involvedClients.contains(client) ?? false
-        let running = stage.runningClients.contains(client)
-        let waiting = model.waitingCount(for: client)
-        let hovered = hoveredClient == client
-
-        return Button { model.focusTab(client) } label: {
-            ZStack(alignment: .topTrailing) {
-                Group {
-                    if isWide {
-                        HStack(spacing: 8) {
-                            ClientGlyph(client: client, size: 15)
-                                .foregroundStyle(isActive || isInSplit || hovered ? palette.clientColor(client) : palette.muted)
-                            Text(client.label)
-                                .font(.system(size: 12, weight: isActive ? .semibold : .medium))
-                                .foregroundStyle(isActive || hovered ? palette.ink : palette.muted)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            if waiting > 0 {
-                                Text("\(waiting)")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(palette.clientColor(client), in: Capsule())
-                            } else if running {
-                                Circle().fill(palette.success).frame(width: 6, height: 6)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                    } else {
-                        VStack(spacing: 3) {
-                            ClientGlyph(client: client, size: max(14, round(16.5 * scale)))
-                                .foregroundStyle(isActive || isInSplit || hovered ? palette.clientColor(client) : palette.muted)
-                            Text(client.shortLabel)
-                                .font(.system(size: max(9, round(10 * scale)), weight: isActive ? .semibold : .medium))
-                                .foregroundStyle(isActive || hovered ? palette.ink : palette.muted)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .frame(width: width, height: height)
-                .background {
-                    if isActive {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(palette.clientWash(client))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(palette.clientColor(client).opacity(0.65), lineWidth: 1.15)
-                            }
-                            .matchedGeometryEffect(id: "activeClientTab", in: tabNamespace)
-                    } else if isInSplit || hovered {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(palette.hover.opacity(isInSplit ? 0.80 : 0.58))
-                    }
-                }
-
-                if !isWide {
-                    if waiting > 0 {
-                        Text("\(waiting)")
-                            .font(.system(size: max(8.5, round(8.5 * scale)), weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1.5)
-                            .background(palette.clientColor(client), in: Capsule())
-                            .offset(x: 3, y: -3)
-                    } else if running {
-                        Circle()
-                            .fill(palette.success)
-                            .frame(width: 5.5, height: 5.5)
-                            .offset(x: -5, y: 5)
-                    }
-                }
-            }
-            .scaleEffect(hovered ? 1.04 : 1.0)
+        .onHover { inside in
+            if inside { hoveredClient = client } else if hoveredClient == client { hoveredClient = nil }
         }
-        .buttonStyle(.plain)
-        .onHover { h in withAnimation(.spring(response: 0.22, dampingFraction: 0.68)) { hoveredClient = h ? client : nil } }
-        .help("切到 \(client.label) 单页（\(client.roleHint)）")
+        .help("\(client.groupName) · \(jobs.count) 个待办，右键展开")
+        .accessibilityLabel(client.groupName)
     }
 
-    private func splitPresetButton(_ title: String, active: Bool, hScale: CGFloat, action: @escaping () -> Void) -> some View {
+    private func dockAction(_ icon: String, _ name: String, width: CGFloat, height: CGFloat, expanded: Bool,
+                            primary: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: round(11 * hScale), weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? palette.accent : palette.muted)
-                .padding(.horizontal, 8)
-                .frame(height: round(28 * hScale))
-                .background(active ? palette.accentWash : palette.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        .strokeBorder(active ? palette.accent.opacity(0.55) : palette.line)
-                }
-        }
-        .buttonStyle(.plain)
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 13.5, weight: .medium))
+                if expanded { Text(name).font(.system(size: 11.5, weight: .medium)).lineLimit(1) }
+            }
+            .foregroundStyle(primary ? palette.accentText : palette.muted)
+            .frame(width: width, height: height)
+            .background(primary ? palette.accent : palette.surface.opacity(0.64), in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain).help(name).accessibilityLabel(name)
     }
 
     private func splitOverflowMenu(width: CGFloat, height: CGFloat, iconSize: CGFloat, wideLabel: String?) -> some View {
-        Menu {
-            Button("Codex | Antigravity（主力 + 审查）") { model.applySplit(.codex, .antigravity, ratio: 0.50) }
-            Button("Codex | Gemini（编码 + 多模态资料）") { model.applySplit(.codex, .gemini, ratio: 0.54) }
-            Button("Codex | Claude（双代码/双视角）") { model.applySplit(.codex, .claude, ratio: 0.50) }
-            Button("Antigravity | Gemini（Google 双端）") { model.applySplit(.antigravity, .gemini, ratio: 0.50) }
-            Divider()
-            Button("三端 1+2：Codex + Antigravity + Gemini") { model.applyThreeSplit(.codex, .antigravity, .gemini) }
-            Button("三端 1+2：Codex + Antigravity + Claude") { model.applyThreeSplit(.codex, .antigravity, .claude) }
-        } label: {
+        Button { model.onDockActions?(.split) } label: {
             HStack(spacing: 6) {
                 Image(systemName: "rectangle.split.2x2")
                     .font(.system(size: iconSize, weight: .medium))
@@ -942,44 +907,15 @@ private struct StageBarView: View {
             .frame(width: width, height: height)
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
         .frame(width: width, height: height)
         .background(palette.surface.opacity(0.72), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(palette.line.opacity(0.8)) }
         .help("更多双拼 / 三端联合分屏布局")
     }
 
-    private func newWorkflowIconButton(width: CGFloat, height: CGFloat, iconSize: CGFloat, wideTitle: String?) -> some View {
-        Button { model.openCompose(.implementReviewFix) } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "plus").font(.system(size: iconSize, weight: .semibold))
-                if let wideTitle {
-                    Text(wideTitle).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
-                }
-            }
-            .foregroundStyle(palette.accentText)
-            .frame(width: width, height: height)
-            .background(palette.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help("新建协作 / 启动 Workflow（⌘N）")
-    }
-
     private func themeQuickMenu(width: CGFloat, height: CGFloat, iconSize: CGFloat, wideTitle: String?) -> some View {
-        Menu {
-            ForEach(WorkstationThemePreset.allCases) { preset in
-                Button { themeStore.selectPreset(preset) } label: {
-                    if themeStore.preset == preset && !themeStore.hasCustomOverrides {
-                        Label(preset.label, systemImage: "checkmark")
-                    } else {
-                        Text(preset.label)
-                    }
-                }
-            }
-            Divider()
-            Button("日间 / 夜间模式与自定义色值…") { model.openSettings() }
-        } label: {
+        Button { model.onDockActions?(.themes) } label: {
             HStack(spacing: 6) {
                 Image(systemName: "paintpalette").font(.system(size: iconSize, weight: .medium))
                 if let wideTitle { Text(wideTitle).font(.system(size: 11.5, weight: .medium)) }
@@ -988,55 +924,14 @@ private struct StageBarView: View {
             .frame(width: width, height: height)
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
         .frame(width: width, height: height)
         .background(palette.accentWash.opacity(0.72), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .help("快速切换配色主题（当前：\(themeStore.preset.label)）")
     }
 
     private func dockEdgeMenu(width: CGFloat, height: CGFloat, iconSize: CGFloat, wideTitle: String?) -> some View {
-        Menu {
-            ForEach(StageBarEdge.allCases) { edge in
-                Button { model.stageBarEdge = edge } label: {
-                    if model.stageBarEdge == edge {
-                        Label("停靠在\(edge.label)", systemImage: "checkmark")
-                    } else {
-                        Label("停靠在\(edge.label)", systemImage: edge.symbolName)
-                    }
-                }
-            }
-            Divider()
-            Button("悬浮滑块微调宽/长（无需打开主窗口）…") {
-                model.onToggleDockSizeHud?()
-            }
-            if isVertical {
-                Menu("快速调整宽度") {
-                    Button("紧凑窄栏（66 px）") { model.setDockVerticalWidth(66) }
-                    Button("默认图标栏（80 px）") { model.setDockVerticalWidth(80) }
-                    Button("宽侧边栏（132 px · 显示完整名称）") { model.setDockVerticalWidth(132) }
-                    Button("特宽侧边栏（166 px）") { model.setDockVerticalWidth(166) }
-                }
-                Menu("快速调整长度") {
-                    Button("短栏（58%）") { model.setDockVerticalLengthPercent(58) }
-                    Button("适中（76%）") { model.setDockVerticalLengthPercent(76) }
-                    Button("长栏（90%）") { model.setDockVerticalLengthPercent(90) }
-                    Button("贴满全高（100%）") { model.setDockVerticalLengthPercent(100) }
-                }
-            } else {
-                Menu("快速调整高度") {
-                    Button("紧凑（42 px）") { model.setDockHorizontalHeight(42) }
-                    Button("标准（48 px）") { model.setDockHorizontalHeight(48) }
-                    Button("舒适（58 px）") { model.setDockHorizontalHeight(58) }
-                }
-                Menu("快速调整长度") {
-                    Button("居中短栏（75%）") { model.setDockHorizontalLengthPercent(75) }
-                    Button("标准（90%）") { model.setDockHorizontalLengthPercent(90) }
-                    Button("贴满全宽（98%）") { model.setDockHorizontalLengthPercent(98) }
-                }
-            }
-            Button("重置为默认尺寸") { model.resetDockDimensions() }
-        } label: {
+        Button { model.onDockActions?(.edges) } label: {
             HStack(spacing: 6) {
                 Image(systemName: model.stageBarEdge.symbolName).font(.system(size: iconSize, weight: .medium))
                 if let wideTitle { Text(wideTitle).font(.system(size: 11.5, weight: .medium)) }
@@ -1045,24 +940,11 @@ private struct StageBarView: View {
             .frame(width: width, height: height)
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
         .frame(width: width, height: height)
         .background(palette.surface.opacity(0.68), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.line.opacity(0.7)) }
         .help("切换停靠方向或调节宽高 · 隐藏主窗口时也可直接拖边缘缩放")
-    }
-
-    private func toggleMainWindowIconButton(size: CGFloat) -> some View {
-        Button { model.onToggleMainWindow?() } label: {
-            Image(systemName: "sidebar.left")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(model.isMainWindowVisible ? palette.accent : palette.muted)
-                .frame(width: size, height: size)
-                .background(model.isMainWindowVisible ? palette.accentWash : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help("展开 / 收起工作台主界面")
     }
 
     private func settingsIconButton(width: CGFloat, height: CGFloat, iconSize: CGFloat, wideTitle: String?) -> some View {
@@ -1105,767 +987,27 @@ private struct StageBarView: View {
     }
 }
 
-// MARK: - Responsive FlowLayout (Never breaks chip words at any font scale)
-
-private struct ChipFlowLayout: Layout {
-    var spacing: CGFloat = 6
-    var lineSpacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var usedWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                x = 0
-                y += lineHeight + lineSpacing
-                lineHeight = 0
-            }
-            usedWidth = max(usedWidth, x + size.width)
-            x += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
-        }
-        return CGSize(width: proposal.width ?? usedWidth, height: y + lineHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var lineHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += lineHeight + lineSpacing
-                lineHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
-        }
-    }
-}
-
-// MARK: - Main V2.1 Workstation View
-
-private struct BridgeView: View {
-    @ObservedObject var model: WorkstationModel
-    @ObservedObject var stage: WindowStageManager
-    @ObservedObject var themeStore: WorkstationThemeStore
-    @ObservedObject var codexRunner: CodexRunner
-
-    @AppStorage("workstation.sidebarWidth") private var sidebarWidth: Double = 310
-    @Environment(\.colorScheme) private var scheme
-    @State private var showDiffExpanded = false
-    @State private var dismissAccessibilityBanner = false
-    @State private var dragStartWidth: Double?
-    @State private var isHoveringDivider = false
-    @FocusState private var searchFocused: Bool
-
-    private var palette: WorkstationPalette { themeStore.palette(for: scheme) }
-    private var clampedSidebarWidth: CGFloat { CGFloat(min(max(sidebarWidth, 230), 520)) }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: clampedSidebarWidth)
-            sidebarSplitter
-            workspace
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(minWidth: 880, minHeight: 540)
-        .background(palette.canvas)
-        .tint(palette.accent)
-        .sheet(item: $model.sheet) { sheet in
-            switch sheet {
-            case .compose(let draft):
-                ComposeView(draft: draft) { payload in
-                    try model.saveCompose(payload, draft: draft)
-                }
-                .environment(\.workstationPalette, palette)
-                .environment(\.workstationTextScale, WorkstationTextSize.scale(for: themeStore.fontPercent))
-            case .settings:
-                SettingsView(
-                    themeStore: themeStore,
-                    stageManager: stage,
-                    stageBarEdge: $model.stageBarEdge,
-                    onDockGeometryChanged: { model.onDockGeometryChanged?() }
-                )
-                .environment(\.workstationPalette, palette)
-            }
-        }
-        .environment(\.workstationPalette, palette)
-        .environment(\.workstationTextScale, WorkstationTextSize.scale(for: themeStore.fontPercent))
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            model.refresh()
-        }
-    }
-
-    private var sidebarSplitter: some View {
-        ZStack {
-            Rectangle()
-                .fill(isHoveringDivider || dragStartWidth != nil ? palette.accent : palette.line)
-                .frame(width: isHoveringDivider || dragStartWidth != nil ? 2 : 1)
-        }
-        .frame(width: 7)
-        .frame(maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHoveringDivider = hovering
-            if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    if dragStartWidth == nil { dragStartWidth = Double(clampedSidebarWidth) }
-                    sidebarWidth = min(max((dragStartWidth ?? 310) + value.translation.width, 230), 520)
-                }
-                .onEnded { _ in dragStartWidth = nil }
-        )
-        .onTapGesture(count: 2) { sidebarWidth = 310 }
-        .help("左右拖动调整侧栏宽度（双击恢复默认）")
-    }
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 28, height: 28)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("无语工作站")
-                        .workstationFont(14, weight: .semibold)
-                        .foregroundStyle(palette.ink)
-                    Text("MCP 共享黑板 · \(themeStore.preset.label)")
-                        .workstationFont(10)
-                        .foregroundStyle(palette.quiet)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 30)
-            .padding(.bottom, 12)
-
-            Button { model.openCompose(.implementReviewFix) } label: {
-                Label("新建协作 / Workflow", systemImage: "bolt.horizontal.circle")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(WorkstationButtonStyle(.primary))
-            .keyboardShortcut("n", modifiers: .command)
-            .padding(.horizontal, 13)
-            .padding(.bottom, 12)
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(palette.quiet)
-                TextField("搜索线程、项目或正文…", text: $model.searchQuery)
-                    .textFieldStyle(.plain)
-                    .workstationFont(12)
-                    .focused($searchFocused)
-                if !model.searchQuery.isEmpty {
-                    Button { model.searchQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(palette.quiet)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 30)
-            .background(palette.field, in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.line) }
-            .padding(.horizontal, 13)
-            .padding(.bottom, 10)
-
-            Picker("状态", selection: $model.statusScope) {
-                ForEach(StatusScope.allCases) { scope in Text(scope.label).tag(scope) }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 13)
-            .padding(.bottom, 10)
-
-            ChipFlowLayout(spacing: 6, lineSpacing: 6) {
-                clientFilterChip(nil)
-                ForEach(Client.allCases) { client in clientFilterChip(client) }
-            }
-            .padding(.horizontal, 13)
-            .padding(.bottom, 10)
-
-            Rectangle().fill(palette.line).frame(height: 1)
-
-            if model.filteredThreads.isEmpty {
-                VStack(spacing: 6) {
-                    Spacer()
-                    Image(systemName: "tray").font(.system(size: 22)).foregroundStyle(palette.quiet)
-                    Text("当前筛选下暂无协作线程").workstationFont(12).foregroundStyle(palette.muted)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else {
-                List(selection: $model.selectedThreadID) {
-                    ForEach(model.filteredThreads) { thread in
-                        threadRow(thread)
-                            .tag(thread.id)
-                            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
-                            .listRowSeparator(.hidden)
-                    }
-                }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-            }
-
-            Rectangle().fill(palette.line).frame(height: 1)
-            HStack(spacing: 4) {
-                Button { model.onToggleStageBar?() } label: {
-                    Label(model.isStageBarVisible ? "隐藏顶栏" : "显示顶栏", systemImage: "menubar.rectangle")
-                }
-                .buttonStyle(WorkstationButtonStyle(.quiet, compact: true))
-                Spacer()
-                Button { model.openSettings() } label: {
-                    Label("设置与配色", systemImage: "paintpalette")
-                }
-                .buttonStyle(WorkstationButtonStyle(.quiet, compact: true))
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 38)
-        }
-        .frame(maxHeight: .infinity)
-        .background(palette.sidebar)
-    }
-
-    private func clientFilterChip(_ client: Client?) -> some View {
-        let active = model.clientFilter == client
-        let count = client.map { model.waitingCount(for: $0) } ?? model.totalPendingCount
-        return Button {
-            model.clientFilter = client
-            if model.selectedThread == nil { model.selectedThreadID = model.filteredThreads.first?.id }
-        } label: {
-            HStack(spacing: 4) {
-                ClientGlyph(client: client, size: 12)
-                    .foregroundStyle(active ? palette.clientColor(client) : palette.muted)
-                Text(client?.shortLabel ?? "全部")
-                    .workstationFont(11, weight: active ? .semibold : .medium)
-                    .foregroundStyle(active ? palette.ink : palette.muted)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                if count > 0 {
-                    Text("\(count)")
-                        .workstationFont(10, weight: .semibold)
-                        .monospacedDigit()
-                        .foregroundStyle(active ? palette.clientColor(client) : palette.quiet)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(active ? palette.clientWash(client) : palette.surface.opacity(0.6), in: Capsule())
-            .overlay { Capsule().strokeBorder(active ? palette.clientColor(client).opacity(0.5) : palette.line) }
-            .fixedSize(horizontal: true, vertical: true)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func threadRow(_ thread: ConversationThread) -> some View {
-        let selected = model.selectedThreadID == thread.id
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Circle().fill(palette.statusColor(thread.status)).frame(width: 7, height: 7)
-                Text(thread.subject).workstationFont(12.5, weight: .semibold).foregroundStyle(palette.ink).lineLimit(1)
-                Spacer(minLength: 4)
-                Text(thread.updatedAt.formatted(.relative(presentation: .named))).workstationFont(10).foregroundStyle(palette.quiet)
-            }
-            HStack(spacing: 5) {
-                if let waiting = thread.waitingFor {
-                    Text("待 \(waiting.shortLabel)")
-                        .workstationFont(10, weight: .semibold)
-                        .foregroundStyle(palette.clientColor(waiting))
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(palette.clientWash(waiting), in: RoundedRectangle(cornerRadius: 4))
-                } else {
-                    Text(thread.status.label).workstationFont(10, weight: .medium).foregroundStyle(palette.statusColor(thread.status))
-                }
-                Text(thread.participants.map(\.shortLabel).joined(separator: " ⇄ "))
-                    .workstationFont(10).foregroundStyle(palette.muted).lineLimit(1)
-                Spacer(minLength: 2)
-                if !thread.workflowSteps.isEmpty {
-                    Text("\(thread.completedStepCount)/\(thread.workflowSteps.count)")
-                        .workstationFont(10, weight: .medium).monospacedDigit().foregroundStyle(palette.accent)
-                }
-                Text("\(thread.messages.count)轮").workstationFont(10).foregroundStyle(palette.quiet)
-            }
-        }
-        .padding(.horizontal, 9).padding(.vertical, 8)
-        .background(selected ? palette.selected : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .contentShape(Rectangle())
-    }
-
-    private var workspace: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                ClientGlyph(client: model.clientFilter, size: 15)
-                    .foregroundStyle(palette.clientColor(model.clientFilter))
-                Text(model.clientFilter?.label ?? "全部协作线程")
-                    .workstationFont(13, weight: .semibold)
-                    .foregroundStyle(palette.ink)
-
-                Spacer()
-
-                if !model.isStageBarVisible {
-                    HStack(spacing: 4) {
-                        Button("Codex | AGY") { model.applySplit(.codex, .antigravity) }
-                            .buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
-                        Button("Codex | Gem") { model.applySplit(.codex, .gemini) }
-                            .buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
-                    }
-                }
-
-                Button { model.refresh(reportSuccess: true) } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(WorkstationButtonStyle(.quiet, compact: true))
-                .keyboardShortcut("r", modifiers: .command)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .frame(height: 56)
-
-            Rectangle().fill(palette.line).frame(height: 1)
-
-            if !stage.isAccessibilityTrusted && !dismissAccessibilityBanner {
-                HStack(spacing: 10) {
-                    Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(palette.warning)
-                    Text("若「设备控制和数据访问」里已有旧条目，请先点「−」删除，再把 ~/Applications/无语工作站.app 拖入列表即可启用一键分屏。")
-                        .workstationFont(11.5)
-                        .foregroundStyle(palette.ink)
-                    Spacer()
-                    Button("Finder 定位应用") {
-                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
-                    }
-                    .buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
-                    Button("打开系统设置") { stage.requestAccessibilityPermission() }
-                        .buttonStyle(WorkstationButtonStyle(.primary, compact: true))
-                    Button { dismissAccessibilityBanner = true } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.quiet)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(palette.warningWash)
-                Rectangle().fill(palette.line).frame(height: 1)
-            }
-
-            if let thread = model.selectedThread {
-                threadDetail(thread).id(thread.id)
-            } else {
-                emptyState
-            }
-
-            if let feedback = model.feedback {
-                Rectangle().fill(palette.line).frame(height: 1)
-                HStack(spacing: 7) {
-                    Image(systemName: feedback.isError ? "exclamationmark.circle" : "checkmark.circle")
-                        .foregroundStyle(feedback.isError ? palette.danger : palette.success)
-                    Text(feedback.message)
-                        .workstationFont(11)
-                        .foregroundStyle(feedback.isError ? palette.danger : palette.muted)
-                        .textSelection(.enabled)
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 7)
-            }
-        }
-    }
-
-    private func fluidContentWidth(for availableWidth: CGFloat) -> CGFloat {
-        let scale = WorkstationTextSize.scale(for: themeStore.fontPercent)
-        // Always fill ~85% of the workspace canvas; gently expand up to ~91% as font scale grows
-        let ratio = min(0.91, max(0.84, 0.85 + max(0, scale - 1.0) * 0.17))
-        let maxAllowed = max(480, availableWidth - 32)
-        return min(maxAllowed, max(540, floor(availableWidth * ratio)))
-    }
-
-    private var emptyState: some View {
-        GeometryReader { proxy in
-            let targetWidth = fluidContentWidth(for: proxy.size.width)
-            VStack(spacing: 14) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
-                    .resizable().scaledToFit().frame(width: 76, height: 76)
-                Text("开始一次多模型协同 Workflow")
-                    .workstationFont(22, weight: .semibold).foregroundStyle(palette.ink)
-                Text("Codex 主力实现 · Antigravity（Gemini 4 + 内置 Claude）审查与编排 · Gemini Ultra 多模态初读")
-                    .workstationFont(12.5).foregroundStyle(palette.muted).multilineTextAlignment(.center)
-
-                HStack(spacing: 12) {
-                    quickLaunchCard(.implementReviewFix)
-                    quickLaunchCard(.codeDiffReview)
-                    quickLaunchCard(.multimodalToCode)
-                }
-                .padding(.top, 6)
-                .frame(width: targetWidth)
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func quickLaunchCard(_ template: WorkflowTemplate) -> some View {
-        Button { model.openCompose(template) } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(template.title).workstationFont(13, weight: .semibold).foregroundStyle(palette.ink).lineLimit(1)
-                Text(template.subtitle).workstationFont(11.5).foregroundStyle(palette.muted).lineLimit(3).multilineTextAlignment(.leading)
-                Spacer(minLength: 8)
-                HStack(spacing: 4) {
-                    Text("立即启动").workstationFont(11.5, weight: .semibold).foregroundStyle(palette.accent)
-                    Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(palette.accent)
-                }
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, minHeight: 138, maxHeight: 162, alignment: .leading)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.line) }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func threadDetail(_ thread: ConversationThread) -> some View {
-        let isLocalCodexRunning = codexRunner.runningThreadID == thread.id
-        let isLiveInProgress = thread.status == .inProgress || isLocalCodexRunning
-
-        return VStack(spacing: 0) {
-            GeometryReader { proxy in
-                let targetWidth = fluidContentWidth(for: proxy.size.width)
-                ScrollViewReader { scrollProxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            threadHeader(thread)
-                            if !thread.workflowSteps.isEmpty { workflowStepper(thread) }
-                            if thread.workspacePath != nil || !thread.attachedFiles.isEmpty || thread.gitDiffSummary != nil {
-                                contextCard(thread)
-                            }
-                            VStack(alignment: .leading, spacing: 14) {
-                                ForEach(Array(thread.messages.enumerated()), id: \.element.id) { idx, message in
-                                    messageCard(message, index: idx + 1)
-                                        .id(message.id)
-                                }
-                            }
-                            if isLiveInProgress {
-                                liveActivityCard(isLocalCodexRunning: isLocalCodexRunning)
-                                    .id("live-activity-anchor")
-                            }
-                        }
-                        .frame(width: targetWidth, alignment: .leading)
-                        .padding(.vertical, 20)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .onChange(of: thread.messages.count) {
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            if isLiveInProgress {
-                                scrollProxy.scrollTo("live-activity-anchor", anchor: .bottom)
-                            } else if let lastID = thread.messages.last?.id {
-                                scrollProxy.scrollTo(lastID, anchor: .bottom)
-                            }
-                        }
-                    }
-                }
-            }
-            Rectangle().fill(palette.line).frame(height: 1)
-            actionBar(thread)
-        }
-    }
-
-    private func liveActivityCard(isLocalCodexRunning: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(isLocalCodexRunning
-                    ? "⚡ Codex 正在工作站内自动执行（已用时 \(codexRunner.elapsedSeconds)s）"
-                    : "⚡ 多模型自动协同进行中（实时直播，新轮次将自动上屏）")
-                    .workstationFont(12.5, weight: .semibold)
-                    .foregroundStyle(palette.accent)
-                Spacer()
-                if isLocalCodexRunning {
-                    Button("停止") { codexRunner.cancel() }
-                        .buttonStyle(WorkstationButtonStyle(.subtleDanger, compact: true))
-                }
-            }
-            if isLocalCodexRunning {
-                if !codexRunner.liveStatusText.isEmpty {
-                    Text(codexRunner.liveStatusText)
-                        .workstationFont(11.5, weight: .medium)
-                        .foregroundStyle(palette.ink)
-                }
-                if !codexRunner.liveLogLines.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(codexRunner.liveLogLines.suffix(5).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(palette.muted)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.codeSurface, in: RoundedRectangle(cornerRadius: 8))
-                }
-            } else {
-                Text("Antigravity 与 Codex 正在通过官方 MCP 自动交互，无需手动复制粘贴；每完成一轮都会自动落盘并滚动显示在上方。")
-                    .workstationFont(11.5)
-                    .foregroundStyle(palette.muted)
-            }
-        }
-        .padding(15)
-        .background(palette.accentWash.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(palette.accent.opacity(0.55), lineWidth: 1.2)
-        }
-    }
-
-    private func threadHeader(_ thread: ConversationThread) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(PacketStatus.allCases) { st in
-                        Button(st.label) { model.setStatus(st, for: thread) }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle().fill(palette.statusColor(thread.status)).frame(width: 7, height: 7)
-                        Text(thread.status.label).workstationFont(11, weight: .semibold)
-                        Image(systemName: "chevron.down").font(.system(size: 9))
-                    }
-                    .foregroundStyle(palette.statusColor(thread.status))
-                    .padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(palette.surface, in: Capsule())
-                    .overlay { Capsule().strokeBorder(palette.line) }
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-
-                if let waiting = thread.waitingFor {
-                    HStack(spacing: 5) {
-                        ClientGlyph(client: waiting, size: 12)
-                        Text("当前等待 \(waiting.label)").workstationFont(11, weight: .semibold)
-                    }
-                    .foregroundStyle(palette.clientColor(waiting))
-                    .padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(palette.clientWash(waiting), in: Capsule())
-                }
-
-                Spacer()
-
-                Toggle("原文", isOn: $model.showRawMarkdown).toggleStyle(.checkbox).workstationFont(11).foregroundStyle(palette.muted)
-
-                Button {
-                    if model.copy(thread.id.uuidString) { model.report("已复制线程 ID。") }
-                } label: { Label("ID", systemImage: "number") }
-                .buttonStyle(WorkstationButtonStyle(.quiet, compact: true))
-                .help(thread.id.uuidString)
-
-                Button { model.deleteThread(thread) } label: { Image(systemName: "trash") }
-                    .buttonStyle(WorkstationButtonStyle(.subtleDanger, compact: true))
-                    .help("删除整个协作线程")
-            }
-
-            Text(thread.subject).workstationFont(21, weight: .semibold).foregroundStyle(palette.ink).textSelection(.enabled)
-        }
-    }
-
-    private func workflowStepper(_ thread: ConversationThread) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ChipFlowLayout(spacing: 8, lineSpacing: 8) {
-                ForEach(thread.workflowSteps) { step in
-                    let done = step.completedPacketID != nil
-                    let current = thread.currentStage?.index == step.index && thread.isActive
-                    HStack(spacing: 6) {
-                        if step.index > 0 {
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.quiet)
-                        }
-                        HStack(spacing: 6) {
-                            Image(systemName: done ? "checkmark.circle.fill" : (current ? "record.circle" : "circle"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(done ? palette.success : (current ? palette.clientColor(step.client) : palette.quiet))
-                            Text("\(step.index + 1). \(step.client.shortLabel) · \(step.role)")
-                                .workstationFont(11.5, weight: current ? .semibold : .medium)
-                                .foregroundStyle(current ? palette.ink : palette.muted)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(current ? palette.clientWash(step.client) : palette.surface, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(current ? palette.clientColor(step.client).opacity(0.6) : palette.line) }
-                    }
-                    .fixedSize(horizontal: true, vertical: true)
-                }
-            }
-            if let stage = thread.currentStage, thread.isActive {
-                HStack(alignment: .top, spacing: 7) {
-                    Text("当前阶段指引：")
-                        .workstationFont(11, weight: .semibold)
-                        .foregroundStyle(palette.accent)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Text(stage.instruction)
-                        .workstationFont(11.5)
-                        .foregroundStyle(palette.muted)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(13)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 11))
-        .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(palette.line) }
-    }
-
-    private func contextCard(_ thread: ConversationThread) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if let ws = thread.workspacePath {
-                HStack(spacing: 8) {
-                    Image(systemName: "folder.fill").foregroundStyle(palette.accent).font(.system(size: 12))
-                    Text(ws).workstationFont(11.5).foregroundStyle(palette.ink).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                    Spacer()
-                    Button("Finder 打开") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: ws) }
-                        .buttonStyle(WorkstationButtonStyle(.quiet, compact: true))
-                }
-            }
-            if !thread.attachedFiles.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(thread.attachedFiles, id: \.self) { file in
-                            Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)]) } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.text").font(.system(size: 10))
-                                    Text(URL(fileURLWithPath: file).lastPathComponent).workstationFont(11)
-                                }
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(palette.accentWash, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help("点击在 Finder 中定位：\(file)")
-                        }
-                    }
-                }
-            }
-            if let diff = thread.gitDiffSummary {
-                DisclosureGroup("Git 变更上下文摘要", isExpanded: $showDiffExpanded) {
-                    MarkdownContentView(text: diff, showRaw: false).padding(.top, 6)
-                }
-                .workstationFont(11.5, weight: .semibold)
-            }
-        }
-        .padding(12)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.line) }
-    }
-
-    private func messageCard(_ packet: Packet, index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 7) {
-                Text("#\(index)").workstationFont(10.5, weight: .bold).monospacedDigit().foregroundStyle(palette.quiet)
-                clientChip(packet.from)
-                Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(palette.quiet)
-                clientChip(packet.to)
-                Spacer()
-                Text(packet.createdAt.formatted(date: .abbreviated, time: .shortened)).workstationFont(10.5).foregroundStyle(palette.quiet)
-                Button {
-                    if model.copy(packet.body) { model.report("已复制第 \(index) 轮正文。") }
-                } label: { Image(systemName: "doc.on.doc").font(.system(size: 11)).foregroundStyle(palette.muted) }
-                .buttonStyle(.plain)
-            }
-            Rectangle().fill(palette.line.opacity(0.7)).frame(height: 1)
-            MarkdownContentView(text: packet.body, showRaw: model.showRawMarkdown)
-        }
-        .padding(17)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.line).allowsHitTesting(false) }
-    }
-
-    private func clientChip(_ client: Client) -> some View {
-        HStack(spacing: 5) {
-            ClientGlyph(client: client, size: 13)
-            Text(client.label)
-        }
-        .workstationFont(11, weight: .semibold)
-        .foregroundStyle(palette.clientColor(client))
-        .padding(.horizontal, 7).padding(.vertical, 3.5)
-        .background(palette.clientWash(client), in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func actionBar(_ thread: ConversationThread) -> some View {
-        let target = thread.waitingFor ?? thread.latest.to
-        return HStack(spacing: 8) {
-            Button { model.openReply(thread) } label: { Label("写回执", systemImage: "arrowshape.turn.up.left") }
-                .buttonStyle(WorkstationButtonStyle(.secondary))
-            Button { model.quickCaptureClipboardReply(for: thread) } label: { Label("剪贴板存回执", systemImage: "clipboard") }
-                .buttonStyle(WorkstationButtonStyle(.quiet))
-            Spacer(minLength: 8)
-
-            Menu {
-                Button("只读审查（read-only）") {
-                    model.runCodexAutonomously(for: thread, sandbox: .readOnly)
-                }
-                Button("允许修改项目代码（workspace-write）") {
-                    model.runCodexAutonomously(for: thread, sandbox: .workspaceWrite)
-                }
-            } label: {
-                Label(codexRunner.runningThreadID == thread.id ? "Codex 运行中…" : "直跑 Codex", systemImage: "terminal")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .padding(.horizontal, 10)
-            .frame(height: 31)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.line) }
-            .disabled(codexRunner.isRunning)
-            .help("工作站直接后台调用本地 codex exec 执行本阶段并自动写回执")
-
-            Button { model.launchAutoPilotInAntigravity(for: thread) } label: {
-                Label("全自动协同", systemImage: "bolt.fill")
-            }
-            .buttonStyle(WorkstationButtonStyle(.primary))
-            .help("复制 1 条全自动 /wuyu-flow 指令并切到 Antigravity，后续 Gemini 4 ↔ Codex 多轮自动交互并直播上屏")
-
-            Button { model.dispatchThread(thread, splitWithSender: true) } label: {
-                Label("双拼 \(target.shortLabel)", systemImage: "rectangle.split.2x1")
-            }
-            .buttonStyle(WorkstationButtonStyle(.secondary))
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 11)
-    }
-}
-
 // MARK: - Floating Panel Subclass, Always-Active Edge Resizer, Mini Size HUD & Coordinator
 
 private final class StageBarPanel: NSPanel {
+    var onContextClick: ((NSPoint) -> Void)?
+    override func sendEvent(_ event: NSEvent) {
+        if let onContextClick, event.type == .rightMouseDown ||
+            (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
+            onContextClick(event.locationInWindow)
+            return
+        }
+        super.sendEvent(event)
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
 
-private struct ResizeEdgeMask: OptionSet, Equatable {
-    let rawValue: Int
-    static let left = ResizeEdgeMask(rawValue: 1 << 0)
-    static let right = ResizeEdgeMask(rawValue: 1 << 1)
-    static let top = ResizeEdgeMask(rawValue: 1 << 2)
-    static let bottom = ResizeEdgeMask(rawValue: 1 << 3)
-}
-
 @MainActor
-private final class StageBarEdgeResizeOverlay: NSView {
+final class StageBarEdgeResizeOverlay: NSView {
+    var usesCapsule: (() -> Bool)?
+    var resetCapsule: (() -> Void)?
+    private var draggingCapsule = false
     var edgeProvider: (() -> StageBarEdge)?
     var accentColorProvider: (() -> NSColor)?
     var onResizeBegan: (() -> Void)?
@@ -1892,7 +1034,7 @@ private final class StageBarEdgeResizeOverlay: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect, .enabledDuringMouseDrag],
             owner: self,
             userInfo: nil
         )
@@ -1905,6 +1047,13 @@ private final class StageBarEdgeResizeOverlay: NSView {
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
         return resizeMask(at: local).isEmpty ? nil : self
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if isDragging { applyCursor(for: dragMask); return }
+        let mask = resizeMask(at: convert(event.locationInWindow, from: nil))
+        updateHover(mask: mask)
+        if mask.isEmpty { super.cursorUpdate(with: event) }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -1930,6 +1079,11 @@ private final class StageBarEdgeResizeOverlay: NSView {
         let mask = resizeMask(at: local)
         guard !mask.isEmpty else { return }
 
+        draggingCapsule = usesCapsule?() == true
+        if draggingCapsule && event.clickCount == 2 {
+            resetCapsule?()
+            return
+        }
         isDragging = true
         dragMask = mask
         dragStartMouse = NSEvent.mouseLocation
@@ -1948,6 +1102,14 @@ private final class StageBarEdgeResizeOverlay: NSView {
         let dx = now.x - dragStartMouse.x
         let dy = now.y - dragStartMouse.y
         let visible = dragVisibleFrame
+        if draggingCapsule {
+            let target = CapsuleGeometry.resized(start: dragStartFrame, mask: dragMask, dx: dx, dy: dy,
+                                                 edge: dragDockEdge, visible: visible)
+            win.setFrame(target, display: true)
+            applyCursor(for: dragMask)
+            onResizeChanged?(target)
+            return
+        }
         let m = WindowStageManager.barMargin
         let maxW = max(720, visible.width - m * 2)
         let maxH = max(420, visible.height - m * 2)
@@ -2042,6 +1204,9 @@ private final class StageBarEdgeResizeOverlay: NSView {
 
     private func resizeMask(at p: NSPoint) -> ResizeEdgeMask {
         let dockEdge = edgeProvider?() ?? .top
+        if usesCapsule?() == true {
+            return CapsuleGeometry.hit(p, bounds: bounds, vertical: dockEdge.isVertical)
+        }
         let xBand: CGFloat = dockEdge.isVertical ? 7.5 : 9.0
         let yBand: CGFloat = dockEdge.isVertical ? 9.0 : 6.0
         let cornerBand: CGFloat = 15.0
@@ -2292,10 +1457,27 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     let model: WorkstationModel
     var mainWindow: NSWindow!
     var stageBarPanel: StageBarPanel!
+    private var timelinePanel: StageBarPanel?
+    private var actionPanel: StageBarPanel?
+    private var actionPage: DockPage?
+    private var clickAwayMonitor: Any?
+    private var otherAppMonitor: Any?
+    private var mainBeforeDetach: (frame: CGRect, inspector: Bool)?
+    private var arrivalPanel: NSPanel?
+    private var arrivalDismissTask: Task<Void, Never>?
     var dockSizeHudPanel: StageBarPanel?
     var statusItem: NSStatusItem!
     private var isProgrammaticBarMove = false
     private var edgeSnapTask: Task<Void, Never>?
+    private var edgeTimer: Timer?
+    private var reveal = DockReveal()
+    private var menuTrackingDepth = 0
+    private var transition = 0
+    private var draggingEdge = false
+    private var expanded = false
+    private var avoidImmediateReturn = false
+    private var revealScreen: NSScreen?
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     init(store: BridgeStore) {
         self.model = WorkstationModel(store: store)
@@ -2316,6 +1498,24 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         model.onStageBarEdgeChanged = { [weak self] edge in self?.animateStageBar(to: edge) }
         model.onDockGeometryChanged = { [weak self] in self?.applyLiveDockGeometry() }
         model.onToggleDockSizeHud = { [weak self] in self?.toggleDockSizeHud() }
+        model.onHideTransientDock = { [weak self] in
+            guard let self else { return }
+            self.avoidImmediateReturn = true
+            self.setExpanded(false)
+        }
+        model.onDockActions = { [weak self] page in
+            guard let self else { return }
+            if self.actionPage == page && self.actionPanel?.isVisible == true { self.dismissActions() }
+            else { self.presentActions(page) }
+        }
+        model.onAutoHideChanged = { [weak self] in self?.configureReveal() }
+        model.onDockStyleChanged = { [weak self] in
+            guard let self else { return }
+            self.dockSizeHudPanel?.orderOut(nil)
+            self.applyLiveDockGeometry()
+        }
+        model.onToggleTimelinePanel = { [weak self] in self?.toggleTimelinePanel() }
+        model.onNewPacket = { [weak self] message in self?.animateLetter(message) }
         model.onUpdateBadge = { [weak self] count in self?.updateStatusItemTitle(count: count) }
         model.activeScreenProvider = { [weak self] in self?.currentTargetScreen }
 
@@ -2326,16 +1526,20 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
             object: nil
         )
 
+        NotificationCenter.default.addObserver(self, selector: #selector(menuBegan), name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuEnded), name: NSMenu.didEndTrackingNotification, object: nil)
         model.start()
-        showStageBar()
+        configureReveal()
         showMainWindow()
     }
 
     private var currentTargetScreen: NSScreen? {
-        stageBarPanel?.screen ?? mainWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        revealScreen ?? stageBarPanel?.screen ?? mainWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     @objc private func handleScreenParametersChanged() {
+        dismissActions()
+        revealScreen = nil
         let screen = currentTargetScreen
         model.stageManager.updateMetrics(for: screen)
         if model.isStageBarVisible {
@@ -2347,8 +1551,8 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     private func setupMainWindow() {
         let canvas = model.stageManager.stageCanvasFrame(edge: model.stageBarEdge, reserveBar: true)
-        let width = min(1120, max(920, canvas.width * 0.80))
-        let height = min(760, max(580, canvas.height * 0.86))
+        let width = model.autoHideDock ? canvas.width : min(1512, max(820, canvas.width * 0.945))
+        let height = model.autoHideDock ? canvas.height : min(940, max(500, canvas.height * 0.935))
         let origin = CGPoint(x: canvas.midX - width / 2, y: canvas.midY - height / 2)
 
         let window = NSWindow(
@@ -2361,15 +1565,18 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
-        window.contentMinSize = NSSize(width: 880, height: 540)
+        window.contentMinSize = NSSize(width: 820, height: 500)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = NSHostingView(rootView: BridgeView(model: model, stage: model.stageManager, themeStore: model.themeStore, codexRunner: model.codexRunner))
+        let hosted = NSHostingView(rootView: BridgeView(model: model))
+        hosted.safeAreaRegions = []
+        hosted.sizingOptions = []
+        window.contentView = hosted
         self.mainWindow = window
     }
 
     private func setupStageBarPanel() {
-        let frame = model.stageManager.stageBarFrame(edge: model.stageBarEdge)
+        let frame = dockFrame(edge: model.stageBarEdge, screen: NSScreen.main)
         let panel = StageBarPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -2393,11 +1600,18 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         container.autoresizingMask = [.width, .height]
 
         let hostingView = NSHostingView(rootView: StageBarView(model: model, stage: model.stageManager, themeStore: model.themeStore))
+        hostingView.sizingOptions = []
         hostingView.frame = container.bounds
         hostingView.autoresizingMask = [.width, .height]
         container.addSubview(hostingView)
 
         let resizeOverlay = StageBarEdgeResizeOverlay(frame: container.bounds)
+        resizeOverlay.usesCapsule = { [weak self] in self?.model.compactDock == true }
+        resizeOverlay.resetCapsule = { [weak self] in
+            guard let self else { return }
+            CapsuleGeometry.reset(vertical: self.model.stageBarEdge.isVertical)
+            self.applyLiveDockGeometry()
+        }
         resizeOverlay.autoresizingMask = [.width, .height]
         resizeOverlay.edgeProvider = { [weak self] in self?.model.stageBarEdge ?? .top }
         resizeOverlay.accentColorProvider = { [weak self] in
@@ -2409,6 +1623,9 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         resizeOverlay.onResizeBegan = { [weak self] in
             guard let self else { return }
             self.edgeSnapTask?.cancel()
+            self.transition += 1
+            self.dismissActions()
+            self.draggingEdge = true
             self.isProgrammaticBarMove = true
         }
         resizeOverlay.onResizeChanged = { [weak self] liveFrame in
@@ -2417,26 +1634,208 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         }
         resizeOverlay.onResizeEnded = { [weak self] finalFrame in
             guard let self else { return }
-            self.model.stageManager.saveResizedBarFrame(finalFrame, edge: self.model.stageBarEdge, on: self.stageBarPanel.screen ?? self.currentTargetScreen)
+            let screen = self.stageBarPanel.screen ?? self.currentTargetScreen
+            let edge = self.model.stageBarEdge
+            if self.model.compactDock, let screen {
+                CapsuleGeometry.persist(finalFrame, edge: edge, visible: screen.visibleFrame)
+                self.stageBarPanel.setFrame(self.dockFrame(edge: edge, screen: screen), display: true)
+            } else {
+                self.model.stageManager.saveResizedBarFrame(finalFrame, edge: edge, on: screen)
+            }
             self.clampMainWindowInsideCanvas(animated: false)
-            self.repositionDockSizeHud(near: finalFrame)
+            self.repositionDockSizeHud(near: self.stageBarPanel.frame)
+            self.draggingEdge = false
+            self.reveal.hold(until: self.now + 0.42)
             self.isProgrammaticBarMove = false
         }
         container.addSubview(resizeOverlay, positioned: .above, relativeTo: hostingView)
 
         panel.contentView = container
+        panel.onContextClick = { [weak self] location in
+            guard let self else { return }
+            let size = self.stageBarPanel.frame.size
+            let geo = CapsuleGeometry(size: size, vertical: self.model.stageBarEdge.isVertical)
+            let pointer = CGPoint(x: location.x, y: size.height - location.y)
+            if self.model.compactDock {
+                for (index, client) in AgentDock.agents.enumerated() {
+                    let center = geo.point(index + 1)
+                    if hypot(center.x - pointer.x, center.y - pointer.y) <= geo.icon * 0.62 {
+                        self.presentActions(.agent(client))
+                        return
+                    }
+                }
+            }
+            self.presentActions(.home)
+        }
         self.stageBarPanel = panel
         applyStageBarSizeLimits(for: model.stageBarEdge)
     }
 
+    private func presentActions(_ page: DockPage) {
+        guard let screen = stageBarPanel.screen ?? currentTargetScreen else { return }
+        if !model.isStageBarVisible { toggleStageBar() }
+        if !expanded { setExpanded(true, animated: false) }
+        let rows = DockCommand.commands(for: page, model: model)
+        let height = DockPaletteLayout.height(rows, visible: screen.visibleFrame)
+        let rect = DockPaletteLayout.frame(edge: model.stageBarEdge, bar: stageBarPanel.frame,
+                                           height: height, visible: screen.visibleFrame)
+        let panel = actionPanel ?? StageBarPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                                                 backing: .buffered, defer: false)
+        panel.title = "无语工作站悬浮菜单"
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        panel.isFloatingPanel = true
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.worksWhenModal = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.acceptsMouseMovedEvents = true
+        let isDark = stageBarPanel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let colors = model.themeStore.palette(for: isDark ? .dark : .light)
+        let actions = DockActionsView(page: page, rows: rows, go: { [weak self] next in self?.presentActions(next) },
+                                      close: { [weak self] in self?.dismissActions() })
+            .environment(\.workstationPalette, colors)
+        let host = NSHostingView(rootView: actions)
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: rect.size)
+        panel.contentView = host
+        panel.setFrame(rect, display: true)
+        actionPanel = panel
+        actionPage = page
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        if clickAwayMonitor == nil {
+            clickAwayMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+                guard let self else { return event }
+                if event.type == .keyDown {
+                    if event.keyCode == 53 { self.dismissActions(); return nil }
+                } else if event.window != self.actionPanel && event.window != self.stageBarPanel {
+                    self.dismissActions()
+                }
+                return event
+            }
+            // Observe only the outside click needed to dismiss the non-activating
+            // palette. No event contents or coordinates are retained.
+            otherAppMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor in self?.dismissActions() }
+            }
+        }
+    }
+
+    private func dismissActions() {
+        guard actionPanel != nil else { return }
+        actionPanel?.orderOut(nil)
+        actionPanel = nil
+        actionPage = nil
+        if let clickAwayMonitor { NSEvent.removeMonitor(clickAwayMonitor); self.clickAwayMonitor = nil }
+        if let otherAppMonitor { NSEvent.removeMonitor(otherAppMonitor); self.otherAppMonitor = nil }
+        reveal.hold(until: now + 0.20)
+    }
+
+    private func dockFrame(edge: StageBarEdge, screen: NSScreen?) -> CGRect {
+        guard model.compactDock, let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return model.stageManager.stageBarFrame(edge: edge, on: screen)
+        }
+        return CapsuleGeometry.saved(edge: edge, visible: screen.visibleFrame, fallback: .forScreen(screen))
+    }
+
+    private func animateLetter(_ packet: Packet) {
+        guard model.compactDock, model.isStageBarVisible, expanded, stageBarPanel.isVisible,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              UserDefaults.standard.object(forKey: "workstation.hud.letters") as? Bool != false else { return }
+        arrivalDismissTask?.cancel()
+        arrivalPanel?.orderOut(nil)
+        let dock = stageBarPanel.frame
+        let edge = model.stageBarEdge
+        let frame = DockFlight.panelFrame(dock: dock, edge: edge)
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        let host = NSHostingView(rootView: DockFlight(edge: edge, sender: packet.author == .user ? nil : packet.from,
+                                                    receiver: packet.to, dockSize: dock.size))
+        host.sizingOptions = []
+        panel.contentView = host
+        arrivalPanel = panel
+        panel.orderFrontRegardless()
+        arrivalDismissTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1450)) } catch { return }
+            self?.arrivalPanel?.orderOut(nil)
+            self?.arrivalPanel = nil
+        }
+    }
+
+    private func returnTimeline() {
+        timelinePanel?.orderOut(nil)
+        if let prior = mainBeforeDetach {
+            if !mainWindow.styleMask.contains(.fullScreen) {
+                mainWindow.setFrame(prior.frame, display: true)
+            }
+            model.navigation.showInspector = prior.inspector
+            mainBeforeDetach = nil
+        }
+        model.navigation.panelVisible = false
+        mainWindow.contentMinSize = NSSize(width: 820, height: 500)
+        clampMainWindowInsideCanvas(animated: false)
+    }
+
+    private func toggleTimelinePanel() {
+        if let panel = timelinePanel, panel.isVisible {
+            returnTimeline()
+            return
+        }
+        if timelinePanel == nil {
+            let visible = currentTargetScreen?.visibleFrame ?? mainWindow.frame
+            let width = min(650, max(430, visible.width * 0.39))
+            let height = min(820, visible.height * 0.81)
+            let inset = model.stageBarEdge == .right && model.isStageBarVisible ? stageBarPanel.frame.width + 20 : 16
+            let panel = StageBarPanel(
+                contentRect: CGRect(x: visible.maxX - width - inset, y: visible.midY - height / 2, width: width, height: height),
+                styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.title = "无语工作站 · 时间线"
+            panel.isFloatingPanel = true
+            panel.hidesOnDeactivate = false
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.isReleasedWhenClosed = false
+            panel.level = .floating
+            panel.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+            panel.minSize = NSSize(width: 350, height: 360)
+            panel.delegate = self
+            panel.contentView = NSHostingView(rootView: DetachedTimeline(model: model, navigation: model.navigation, theme: model.themeStore))
+            timelinePanel = panel
+        }
+        mainBeforeDetach = (mainWindow.frame, model.navigation.showInspector)
+        let usable = model.stageManager.stageCanvasFrame(edge: model.stageBarEdge, on: currentTargetScreen, reserveBar: model.isStageBarVisible)
+        if let panel = timelinePanel, usable.width >= 962, !mainWindow.styleMask.contains(.fullScreen) {
+            let w = min(usable.width - 592, max(355, min(650, usable.width * 0.404)))
+            let h = min(usable.height, max(530, mainWindow.frame.height))
+            let y = floor(usable.midY - h / 2)
+            model.navigation.showInspector = false
+            mainWindow.contentMinSize = NSSize(width: 575, height: 500)
+            mainWindow.setFrame(CGRect(x: usable.minX, y: y, width: usable.width - w - 12, height: h), display: true)
+            panel.setFrame(CGRect(x: usable.maxX - w, y: y, width: w, height: h), display: true)
+        }
+        model.navigation.tab = .timeline
+        model.navigation.panelVisible = true
+        timelinePanel?.orderFrontRegardless()
+    }
+
     private func toggleDockSizeHud() {
+        if model.compactDock { model.openSettings(); return }
         if let hud = dockSizeHudPanel, hud.isVisible {
             hud.orderOut(nil)
             return
         }
-        if !model.isStageBarVisible {
-            showStageBar()
-        }
+        if !model.isStageBarVisible { toggleStageBar() }
+        if !expanded { setExpanded(true, animated: false) }
         let hud = dockSizeHudPanel ?? makeDockSizeHudPanel()
         repositionDockSizeHud(near: stageBarPanel.frame)
         hud.orderFrontRegardless()
@@ -2500,6 +1899,16 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     private func applyStageBarSizeLimits(for edge: StageBarEdge) {
+        stageBarPanel.minSize = NSSize(width: 1, height: 1)
+        stageBarPanel.maxSize = NSSize(width: 10000, height: 10000)
+        if model.compactDock {
+            let horizontal = !edge.isVertical
+            let breadth = CapsuleGeometry.breadthRange(edge.isVertical)
+            let extent = CapsuleGeometry.extentRange(edge.isVertical, visible: currentTargetScreen?.visibleFrame ?? mainWindow.frame)
+            stageBarPanel.minSize = NSSize(width: horizontal ? extent.lowerBound : breadth.lowerBound, height: horizontal ? breadth.lowerBound : extent.lowerBound)
+            stageBarPanel.maxSize = NSSize(width: horizontal ? extent.upperBound : breadth.upperBound, height: horizontal ? breadth.upperBound : extent.upperBound)
+            return
+        }
         let visible = (currentTargetScreen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1920, height: 1050)
         if edge.isVertical {
@@ -2513,10 +1922,14 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     func applyLiveDockGeometry() {
         guard model.isStageBarVisible else { return }
+        if model.autoHideDock && !expanded {
+            setExpanded(true, animated: false)
+        }
+        reveal.hold(until: now + 1.1)
         isProgrammaticBarMove = true
         let screen = currentTargetScreen
         applyStageBarSizeLimits(for: model.stageBarEdge)
-        let targetFrame = model.stageManager.stageBarFrame(edge: model.stageBarEdge, on: screen)
+        let targetFrame = dockFrame(edge: model.stageBarEdge, screen: screen)
         stageBarPanel.setFrame(targetFrame, display: true)
         clampMainWindowInsideCanvas(animated: false)
         if dockSizeHudPanel?.isVisible == true {
@@ -2544,6 +1957,10 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         let menu = NSMenu()
         addItem(menu, "展开 / 隐藏工作台面板", #selector(toggleMainWindowAction), key: "\\")
         addItem(menu, "显示 / 收起悬浮切换栏", #selector(toggleStageBarAction), key: "")
+        addItem(menu, "切换边缘自动隐藏 / 常驻", #selector(toggleAutoHide), key: "")
+        addItem(menu, "打开悬浮栏菜单", #selector(showDockActions), key: "")
+        addItem(menu, "打开 / 收回独立时间线", #selector(toggleTimelineAction), key: "")
+        addItem(menu, "切换头像胶囊 / 完整工具栏", #selector(toggleDockStyleAction), key: "")
 
         let dockItem = NSMenuItem(title: "悬浮栏停靠方向", action: nil, keyEquivalent: "")
         let dockMenu = NSMenu(title: "悬浮栏停靠方向")
@@ -2561,12 +1978,14 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         addItem(menu, "切到 Antigravity", #selector(focusAntigravity), key: "2")
         addItem(menu, "切到 Gemini", #selector(focusGemini), key: "3")
         addItem(menu, "切到 Claude", #selector(focusClaude), key: "4")
+        addItem(menu, "切到 DeepSeek Harness", #selector(focusDSH), key: "5")
         menu.addItem(.separator())
         addItem(menu, "双拼：Codex | Antigravity", #selector(splitCodexAGY), key: "")
         addItem(menu, "双拼：Codex | Gemini", #selector(splitCodexGemini), key: "")
         addItem(menu, "三端 1+2：Codex + AGY + Gemini", #selector(splitThreeAGYGem), key: "")
         menu.addItem(.separator())
         addItem(menu, "新建协作 / Workflow…", #selector(newWorkflowAction), key: "n")
+        addItem(menu, "新建自动协作…", #selector(newRelayAction), key: "")
         addItem(menu, "设置与配色…", #selector(showSettingsAction), key: ",")
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出无语工作站", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -2583,72 +2002,133 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         statusItem.button?.title = count > 0 ? " \(count)" : ""
     }
 
-    func showStageBar() {
-        isProgrammaticBarMove = true
-        let screen = currentTargetScreen
-        let targetFrame = model.stageManager.stageBarFrame(edge: model.stageBarEdge, on: screen)
-        stageBarPanel.setFrame(targetFrame, display: true)
-        stageBarPanel.alphaValue = 0
-        stageBarPanel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-            stageBarPanel.animator().alphaValue = 1
-        } completionHandler: { [weak self] in
-            Task { @MainActor in self?.isProgrammaticBarMove = false }
+    @objc private func menuBegan() { menuTrackingDepth += 1 }
+    @objc private func menuEnded() {
+        menuTrackingDepth = max(0, menuTrackingDepth - 1)
+        reveal.hold(until: now + 0.25)
+    }
+    @objc private func toggleAutoHide() { model.autoHideDock.toggle() }
+
+    private func configureReveal() {
+        edgeTimer?.invalidate()
+        edgeTimer = nil
+        reveal = DockReveal()
+        avoidImmediateReturn = false
+        guard model.isStageBarVisible else { setExpanded(false, animated: false); return }
+        if model.autoHideDock {
+            setExpanded(false, animated: false)
+            let timer = Timer(timeInterval: 0.055, target: self, selector: #selector(checkEdge), userInfo: nil, repeats: true)
+            timer.tolerance = 0.012
+            RunLoop.main.add(timer, forMode: .common)
+            edgeTimer = timer
+            if mainWindow.isVisible, mainBeforeDetach == nil, !mainWindow.styleMask.contains(.fullScreen),
+               let screen = mainWindow.screen {
+                mainWindow.setFrame(screen.visibleFrame, display: true)
+            }
+        } else {
+            setExpanded(true)
+            clampMainWindowInsideCanvas(animated: true)
         }
-        model.isStageBarVisible = true
-        clampMainWindowInsideCanvas(animated: true)
+    }
+
+    @objc private func checkEdge() {
+        guard model.autoHideDock, model.isStageBarVisible, !draggingEdge, !isProgrammaticBarMove,
+              actionPanel?.isVisible != true else { return }
+        let point = NSEvent.mouseLocation
+        let screen = expanded ? currentTargetScreen : (NSScreen.screens.first { $0.frame.contains(point) } ?? currentTargetScreen)
+        guard let screen else { return }
+        let edge = model.stageBarEdge
+        if avoidImmediateReturn {
+            if DockReveal.nearEdge(point, edge: edge, visible: screen.visibleFrame) { return }
+            avoidImmediateReturn = false
+        }
+        let action = reveal.update(time: now, visible: screen.visibleFrame, edge: edge,
+                                   frame: stageBarPanel.frame, mouse: point, shown: expanded,
+                                   busy: menuTrackingDepth > 0 || dockSizeHudPanel?.isVisible == true || NSEvent.pressedMouseButtons != 0)
+        switch action {
+        case .show: revealScreen = screen; setExpanded(true)
+        case .hide: setExpanded(false)
+        case .none: break
+        }
+    }
+
+    private func setExpanded(_ show: Bool, animated: Bool = true) {
+        if show && !model.isStageBarVisible { return }
+        transition += 1
+        let serial = transition
+        isProgrammaticBarMove = true
+        edgeSnapTask?.cancel()
+        let edge = model.stageBarEdge
+        let screen = currentTargetScreen
+        applyStageBarSizeLimits(for: edge)
+        let target = dockFrame(edge: edge, screen: screen)
+        let tucked = DockReveal.tucked(target, edge: edge)
+        let visibleBefore = stageBarPanel.isVisible
+        let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && (show || visibleBefore)
+        expanded = show
+        if !show {
+            dismissActions()
+            arrivalDismissTask?.cancel()
+            arrivalPanel?.orderOut(nil)
+            arrivalPanel = nil
+        }
+        if show && !visibleBefore {
+            stageBarPanel.setFrame(animate ? tucked : target, display: true)
+            stageBarPanel.alphaValue = animate ? 0 : 1
+        }
+        stageBarPanel.ignoresMouseEvents = !show
+        if show { stageBarPanel.orderFrontRegardless() }
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard let self, self.transition == serial else { return }
+            if !show {
+                self.stageBarPanel.orderOut(nil)
+                self.revealScreen = nil
+            }
+            self.stageBarPanel.setFrame(target, display: show)
+            self.stageBarPanel.alphaValue = 1
+            self.isProgrammaticBarMove = false
+        }
+        guard animate else { finish(); return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = show ? 0.19 : 0.155
+            ctx.timingFunction = CAMediaTimingFunction(name: show ? .easeOut : .easeIn)
+            stageBarPanel.animator().setFrame(show ? target : tucked, display: true)
+            stageBarPanel.animator().alphaValue = show ? 1 : 0
+        } completionHandler: {
+            Task { @MainActor in finish() }
+        }
     }
 
     func animateStageBar(to edge: StageBarEdge, announce: Bool = true) {
-        guard model.isStageBarVisible else { return }
-        isProgrammaticBarMove = true
-        let screen = currentTargetScreen
-        applyStageBarSizeLimits(for: edge)
-        let targetFrame = model.stageManager.stageBarFrame(edge: edge, on: screen)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.28
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-            stageBarPanel.animator().setFrame(targetFrame, display: true)
-        } completionHandler: { [weak self] in
-            Task { @MainActor in self?.isProgrammaticBarMove = false }
-        }
-        stageBarPanel.orderFrontRegardless()
-        if dockSizeHudPanel?.isVisible == true {
-            repositionDockSizeHud(near: targetFrame)
+        guard model.isStageBarVisible, !draggingEdge else { return }
+        dismissActions()
+        if !model.autoHideDock || expanded || announce {
+            if model.autoHideDock { reveal.hold(until: now + 1.0) }
+            setExpanded(true)
+            if dockSizeHudPanel?.isVisible == true { repositionDockSizeHud(near: dockFrame(edge: edge, screen: currentTargetScreen)) }
         }
         clampMainWindowInsideCanvas(animated: true)
-        if announce {
-            model.showBanner("悬浮栏已停靠到屏幕\(edge.label)")
-        }
+        if announce { model.showBanner("悬浮栏已停靠到屏幕\(edge.label)") }
     }
 
     func raiseStageBar() {
-        guard model.isStageBarVisible else { return }
+        guard model.isStageBarVisible && expanded else { return }
         stageBarPanel.orderFrontRegardless()
     }
 
     func toggleStageBar() {
-        if model.isStageBarVisible {
-            dockSizeHudPanel?.orderOut(nil)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                stageBarPanel.animator().alphaValue = 0
-            } completionHandler: { [weak self] in
-                Task { @MainActor in
-                    self?.stageBarPanel.orderOut(nil)
-                    self?.stageBarPanel.alphaValue = 1
-                }
-            }
-            model.isStageBarVisible = false
-        } else {
-            showStageBar()
+        dockSizeHudPanel?.orderOut(nil)
+        model.isStageBarVisible.toggle()
+        configureReveal()
+        if model.autoHideDock && model.isStageBarVisible {
+            reveal.hold(until: now + 1)
+            setExpanded(true)
         }
     }
 
     func showMainWindow() {
+        if model.autoHideDock, !mainWindow.isVisible, mainBeforeDetach == nil, !mainWindow.styleMask.contains(.fullScreen),
+           let screen = currentTargetScreen { mainWindow.setFrame(screen.visibleFrame, display: false) }
         clampMainWindowInsideCanvas(animated: false, onlyIfVisible: false)
         if !mainWindow.isVisible {
             mainWindow.alphaValue = 0
@@ -2719,13 +2199,13 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         guard let win = notification.object as? NSWindow, win == stageBarPanel || win == mainWindow else { return }
         let targetScreen = win.screen ?? currentTargetScreen
         model.stageManager.updateMetrics(for: targetScreen)
-        if model.isStageBarVisible, win == mainWindow {
+        if model.isStageBarVisible, win == mainWindow, !isProgrammaticBarMove {
             animateStageBar(to: model.stageBarEdge, announce: false)
         }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
-        guard let win = notification.object as? NSWindow, win == stageBarPanel, !isProgrammaticBarMove else { return }
+        guard let win = notification.object as? NSWindow, win == stageBarPanel, !isProgrammaticBarMove, !model.compactDock else { return }
         model.stageManager.saveResizedBarFrame(win.frame, edge: model.stageBarEdge, on: win.screen ?? currentTargetScreen)
         animateStageBar(to: model.stageBarEdge, announce: false)
     }
@@ -2748,20 +2228,47 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender == mainWindow { hideMainWindow(); return false }
+        if sender == timelinePanel { returnTimeline(); return false }
         return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let running = Array(model.team.live.keys)
+        guard !running.isEmpty || model.codexRunner.isRunning else { return .terminateNow }
+        model.team.stopAll()
+        model.codexRunner.cancel()
+        Task { @MainActor in
+            for id in running { await self.model.team.waitUntilIdle(id) }
+            for _ in 0..<40 where self.model.codexRunner.isRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.isFileURL && $0.pathExtension.lowercased() == "wuyu" }) else { return }
+        showMainWindow()
+        model.readTranscript(url)
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showStageBar()
+        if !model.isStageBarVisible { toggleStageBar() }
         showMainWindow()
         return true
     }
 
     @objc func toggleMainWindowAction() { toggleMainWindow() }
+    @objc func showDockActions() { presentActions(.home) }
     @objc func toggleStageBarAction() { toggleStageBar() }
     @objc func toggleDockSizeHudAction() { toggleDockSizeHud() }
+    @objc func toggleTimelineAction() { toggleTimelinePanel() }
+    @objc func toggleDockStyleAction() { model.compactDock.toggle() }
+    @objc func openTranscriptAction() { model.openTranscript() }
+    @objc func showExampleAction() { model.toggleExample(); showMainWindow() }
     @objc func dockTop() { model.stageBarEdge = .top }
     @objc func dockBottom() { model.stageBarEdge = .bottom }
     @objc func dockLeft() { model.stageBarEdge = .left }
@@ -2770,10 +2277,12 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     @objc func focusAntigravity() { model.focusTab(.antigravity) }
     @objc func focusGemini() { model.focusTab(.gemini) }
     @objc func focusClaude() { model.focusTab(.claude) }
+    @objc func focusDSH() { model.focusTab(.dsh) }
     @objc func splitCodexAGY() { model.applySplit(.codex, .antigravity) }
     @objc func splitCodexGemini() { model.applySplit(.codex, .gemini) }
     @objc func splitThreeAGYGem() { model.applyThreeSplit(.codex, .antigravity, .gemini) }
     @objc func newWorkflowAction() { model.openCompose(.implementReviewFix) }
+    @objc func newRelayAction() { model.openRelay() }
     @objc func showSettingsAction() { model.openSettings() }
 }
 
@@ -2806,10 +2315,31 @@ private func makeBridgeMenu(coordinator: WorkstationCoordinator) -> NSMenu {
     let togglePanel = NSMenuItem(title: "展开 / 隐藏工作台", action: #selector(WorkstationCoordinator.toggleMainWindowAction), keyEquivalent: "\\")
     togglePanel.target = coordinator
     stageMenu.addItem(togglePanel)
+    let actionPalette = NSMenuItem(title: "打开悬浮栏菜单", action: #selector(WorkstationCoordinator.showDockActions), keyEquivalent: "m")
+    actionPalette.keyEquivalentModifierMask = [.command, .option, .shift]
+    actionPalette.target = coordinator
+    stageMenu.addItem(actionPalette)
+    let relay = NSMenuItem(title: "新建自动协作…", action: #selector(WorkstationCoordinator.newRelayAction), keyEquivalent: "n")
+    relay.keyEquivalentModifierMask = [.command, .shift]
+    relay.target = coordinator
+    stageMenu.addItem(relay)
+    let transcript = NSMenuItem(title: "打开本地会话记录…", action: #selector(WorkstationCoordinator.openTranscriptAction), keyEquivalent: "o")
+    transcript.target = coordinator
+    stageMenu.addItem(transcript)
+    let timeline = NSMenuItem(title: "独立时间线", action: #selector(WorkstationCoordinator.toggleTimelineAction), keyEquivalent: "t")
+    timeline.keyEquivalentModifierMask = [.command, .option]
+    timeline.target = coordinator
+    stageMenu.addItem(timeline)
+    let demo = NSMenuItem(title: "进入或退出时间线示例", action: #selector(WorkstationCoordinator.showExampleAction), keyEquivalent: "")
+    demo.target = coordinator
+    stageMenu.addItem(demo)
     let c1 = NSMenuItem(title: "切到 Codex", action: #selector(WorkstationCoordinator.focusCodex), keyEquivalent: "1"); c1.target = coordinator; stageMenu.addItem(c1)
     let c2 = NSMenuItem(title: "切到 Antigravity", action: #selector(WorkstationCoordinator.focusAntigravity), keyEquivalent: "2"); c2.target = coordinator; stageMenu.addItem(c2)
     let c3 = NSMenuItem(title: "切到 Gemini", action: #selector(WorkstationCoordinator.focusGemini), keyEquivalent: "3"); c3.target = coordinator; stageMenu.addItem(c3)
     let c4 = NSMenuItem(title: "切到 Claude", action: #selector(WorkstationCoordinator.focusClaude), keyEquivalent: "4"); c4.target = coordinator; stageMenu.addItem(c4)
+    let c5 = NSMenuItem(title: "切到 DeepSeek Harness", action: #selector(WorkstationCoordinator.focusDSH), keyEquivalent: "5")
+    c5.target = coordinator
+    stageMenu.addItem(c5)
     stageItem.submenu = stageMenu
     menu.addItem(stageItem)
 

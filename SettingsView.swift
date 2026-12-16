@@ -5,6 +5,8 @@ struct SettingsView: View {
     @ObservedObject var themeStore: WorkstationThemeStore
     @ObservedObject var stageManager: WindowStageManager
     @Binding var stageBarEdge: StageBarEdge
+    @Binding var compactDock: Bool
+    @Binding var autoHideDock: Bool
     var onDockGeometryChanged: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
@@ -12,6 +14,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage("workstation.codexReasoningEffort") private var codexEffort = "medium"
+    @AppStorage("workstation.hud.letters") private var animateLetters = true
+    @AppStorage(AvatarStyle.key) private var avatarStyle: AvatarStyle = .chibi
     @AppStorage("workstation.codexProxyURL") private var codexProxyURL = ""
     @AppStorage(StageBarMetrics.verticalWidthKey) private var dockVerticalWidth: Double = 88
     @AppStorage(StageBarMetrics.verticalLengthPercentKey) private var dockVerticalLengthPercent: Double = 76
@@ -63,7 +67,7 @@ struct SettingsView: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 13)
         }
-        .frame(width: 620, height: 680)
+        .frame(width: 620, height: min(680, max(440, (NSScreen.main?.visibleFrame.height ?? 800) - 108)))
         .foregroundStyle(palette.ink)
         .background(palette.canvas)
         .tint(palette.accent)
@@ -108,7 +112,7 @@ struct SettingsView: View {
 
     // MARK: - Appearance Card (Antigravity-style grouped rows)
 
-    private var appearanceSection: some View {
+    var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Appearance · 外观与排版")
                 .font(.system(size: 12, weight: .semibold))
@@ -141,6 +145,30 @@ struct SettingsView: View {
 
                 divider.padding(.horizontal, 14)
 
+                settingRow("客户端头像") {
+                    Picker("客户端头像", selection: $avatarStyle) {
+                        ForEach(AvatarStyle.allCases) { item in Text(item.title).tag(item) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 280)
+                }
+                HStack(spacing: 10) {
+                    StationBadge(size: 30)
+                    ForEach(Client.groups) { client in AgentAvatar(client: client, diameter: 30) }
+                }.padding(.horizontal, 14).padding(.bottom, 10)
+                divider.padding(.horizontal, 14)
+                settingRow("悬浮栏样式") {
+                    Picker("悬浮栏样式", selection: $compactDock) {
+                        Text("头像胶囊").tag(true)
+                        Text("完整工具栏").tag(false)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 225)
+                }
+                divider.padding(.horizontal, 14)
+
+                settingRow("鼠标到边缘时显示悬浮栏") {
+                    Toggle("靠边唤出，移开自动收起", isOn: $autoHideDock).labelsHidden().toggleStyle(.switch)
+                }
+                Text(autoHideDock ? "客户端使用整个可用屏幕。指针移到停靠边缘时，悬浮栏会覆盖在窗口上方。" : "悬浮栏常驻，客户端为其保留位置。")
+                    .font(.system(size: 11)).foregroundStyle(palette.muted).padding(.horizontal, 14).padding(.bottom, 12)
+                divider.padding(.horizontal, 14)
                 settingRow("悬浮切换栏停靠位置") {
                     Picker("停靠位置", selection: $stageBarEdge) {
                         ForEach(StageBarEdge.allCases) { edge in
@@ -154,7 +182,15 @@ struct SettingsView: View {
 
                 divider.padding(.horizontal, 14)
 
-                if stageBarEdge.isVertical {
+                if compactDock {
+                    CapsuleControls(edge: stageBarEdge, onChange: onDockGeometryChanged)
+                    divider.padding(.horizontal, 14)
+                    settingRow("收到消息时显示纸飞机") {
+                        Toggle("收到消息时显示纸飞机", isOn: $animateLetters).labelsHidden().toggleStyle(.switch)
+                    }
+                    Text("拖动长边调粗细，拖动两端调长度。四角可一起调整，双击边缘恢复默认尺寸。")
+                        .font(.system(size: 11)).foregroundStyle(palette.muted).padding(14)
+                } else if stageBarEdge.isVertical {
                     settingRow("左右悬浮栏宽度（\(Int(dockVerticalWidth.rounded()))px）") {
                         HStack(spacing: 8) {
                             Slider(value: $dockVerticalWidth, in: 56...180, step: 2)
@@ -436,7 +472,7 @@ struct SettingsView: View {
 
     private var clientBindingsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("四个桌面客户端路径绑定")
+            Text("桌面客户端路径绑定")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(palette.muted)
 
@@ -482,7 +518,7 @@ struct SettingsView: View {
 
     // MARK: - MCP & Update Info
 
-    private var mcpAndUpdateSection: some View {
+    var mcpAndUpdateSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("MCP 集成与本地更新目录")
@@ -507,15 +543,8 @@ struct SettingsView: View {
                     Text("直跑 Codex 推理强度")
                         .font(.system(size: 11.5, weight: .medium))
                     Spacer()
-                    Picker("推理强度", selection: $codexEffort) {
-                        Text("low").tag("low")
-                        Text("medium").tag("medium")
-                        Text("high").tag("high")
-                        Text("xhigh").tag("xhigh")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
+                    ReasoningEffortPicker(selection: $codexEffort)
+                        .frame(width: 294)
                 }
                 HStack(spacing: 10) {
                     Text("Codex 代理（留空自动读系统代理）")
@@ -526,7 +555,7 @@ struct SettingsView: View {
                         .font(.system(size: 11.5, design: .monospaced))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .frame(width: 220)
+                        .frame(width: 294)
                         .background(palette.field, in: RoundedRectangle(cornerRadius: 7))
                         .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(palette.line) }
                 }
@@ -622,5 +651,103 @@ struct MCPHealthStatus {
                 || text.contains("[mcp_servers.wuyu_workstation]")
         }
         return MCPHealthStatus(antigravityHasWuyu: agyWuyu, antigravityHasCodex: agyCodex, codexHasWuyu: codexWuyu)
+    }
+}
+
+/// Each segment gets exactly a quarter of the proposed content width. The native
+/// segmented picker's intrinsic width can exceed its SwiftUI frame on macOS.
+struct ReasoningEffortPicker: View {
+    @Binding var selection: String
+    @Environment(\.workstationPalette) private var palette
+    private let levels = ["low", "medium", "high", "xhigh"]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(levels, id: \.self) { level in
+                let selected = level == selection
+                Button { selection = level } label: {
+                    Text(level)
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .foregroundStyle(selected ? palette.accentText : palette.ink)
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .frame(height: 24)
+                        .background(selected ? palette.accent : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Codex \(level)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(palette.hover, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.line, lineWidth: 0.7).allowsHitTesting(false))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("直跑 Codex 推理强度")
+    }
+}
+
+struct CapsuleControls: View {
+    let edge: StageBarEdge
+    let onChange: (() -> Void)?
+    @Environment(\.workstationPalette) private var palette
+    @AppStorage(CapsuleGeometry.widthKey) private var verticalWidth = 0.0
+    @AppStorage(CapsuleGeometry.heightKey) private var horizontalHeight = 0.0
+    @AppStorage(CapsuleGeometry.horizontalLengthKey) private var horizontalLength = 0.0
+    @AppStorage(CapsuleGeometry.verticalLengthKey) private var verticalLength = 0.0
+
+    private var vertical: Bool { edge.isVertical }
+    private var screenFrame: CGRect {
+        NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+    private var width: Double {
+        let raw = vertical ? verticalWidth : horizontalHeight
+        let metrics = StageBarMetrics.forScreen(NSScreen.main)
+        let initial = vertical ? min(86, metrics.verticalWidth) : max(42, metrics.horizontalHeight)
+        return CapsuleGeometry.clamp(raw > 0 ? raw : initial, CapsuleGeometry.breadthRange(vertical))
+    }
+    private var length: Double {
+        let raw = vertical ? verticalLength : horizontalLength
+        return CapsuleGeometry.clamp(raw > 0 ? raw : width * 5, CapsuleGeometry.extentRange(vertical, visible: screenFrame))
+    }
+    private var breadthBinding: Binding<Double> {
+        Binding(get: { width }, set: { value in
+            let prior = length
+            if vertical { verticalLength = prior; verticalWidth = value.rounded() }
+            else { horizontalLength = prior; horizontalHeight = value.rounded() }
+            onChange?()
+        })
+    }
+    private var lengthBinding: Binding<Double> {
+        Binding(get: { length }, set: { value in
+            if vertical { verticalLength = value.rounded() } else { horizontalLength = value.rounded() }
+            onChange?()
+        })
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("头像胶囊").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button("重置尺寸和位置") {
+                    CapsuleGeometry.reset(vertical: vertical)
+                    onChange?()
+                }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(palette.accent)
+            }
+            slider(vertical ? "宽度" : "高度", value: breadthBinding, range: CapsuleGeometry.breadthRange(vertical))
+            slider("长度", value: lengthBinding, range: CapsuleGeometry.extentRange(vertical, visible: screenFrame))
+        }.padding(.horizontal, 14).padding(.vertical, 12)
+    }
+
+    private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<CGFloat>) -> some View {
+        HStack(spacing: 10) {
+            Text(title).font(.system(size: 11.5, weight: .medium))
+            Spacer()
+            Text("\(Int(value.wrappedValue.rounded())) pt").font(.system(size: 11.5)).monospacedDigit().foregroundStyle(palette.muted)
+            Slider(value: value, in: Double(range.lowerBound)...Double(range.upperBound))
+                .frame(width: 220).accessibilityLabel("头像胶囊\(title)")
+        }
     }
 }

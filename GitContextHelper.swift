@@ -133,7 +133,7 @@ enum GitContextHelper {
         return (parts.joined(separator: "\n\n"), skipped)
     }
 
-    private static func isLikelySecretFile(_ filename: String) -> Bool {
+    static func isLikelySecretFile(_ filename: String) -> Bool {
         let lower = filename.lowercased()
         if lower.hasPrefix(".env") { return true }
         let keywords = ["secret", "credential", "token", "apikey", "api_key", "private", "id_rsa", "id_ed25519", ".pem", ".p12", ".key"]

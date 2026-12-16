@@ -2,13 +2,15 @@ import AppKit
 import SwiftUI
 
 enum Composer: Identifiable {
-    case workflow(WorkflowTemplate)
-    case reply(ConversationThread)
+    case workflow(WorkflowTemplate, parent: Packet? = nil)
+    case reply(ConversationThread, to: Packet? = nil)
+    case exchange(ConversationThread)
 
     var id: String {
         switch self {
-        case .workflow(let tpl): "workflow-\(tpl.rawValue)"
-        case .reply(let thread): "reply-\(thread.id.uuidString)"
+        case .workflow(let tpl, let parent): "workflow-\(tpl.rawValue)-\(parent?.id.uuidString ?? "")"
+        case .reply(let thread, let target): "reply-\((target ?? thread.latest).id.uuidString)"
+        case .exchange(let thread): "exchange-\(thread.id.uuidString)"
         }
     }
 }
@@ -46,7 +48,7 @@ struct ComposeView: View {
     @State private var gitDiffSummary: String?
     @State private var gitStatusNote: String?
     @State private var isCapturingGit = false
-    @State private var launchSplitAfterSave = true
+    @State private var launchSplitAfterSave = false
     @State private var errorMessage: String?
 
     let draft: Composer
@@ -56,33 +58,54 @@ struct ComposeView: View {
         self.draft = draft
         self.onSave = onSave
         switch draft {
-        case .workflow(let tpl):
+        case .workflow(let tpl, let parent):
             _template = State(initialValue: tpl)
-            _from = State(initialValue: tpl.defaultFrom)
-            _to = State(initialValue: tpl.defaultTo)
+            _from = State(initialValue: parent?.from ?? tpl.defaultFrom)
+            _to = State(initialValue: parent?.to ?? tpl.defaultTo)
+            _workspacePath = State(initialValue: parent?.workspacePath ?? "")
+            _launchSplitAfterSave = State(initialValue: false)
             _text = State(initialValue: tpl.bodySkeleton)
-        case .reply(let thread):
+        case .reply(let thread, let original):
             _template = State(initialValue: .custom)
-            let responder = thread.waitingFor ?? thread.latest.to
+            let responder = original?.to ?? thread.waitingFor ?? thread.latest.to
             let target = thread.root.from == responder ? thread.latest.from : thread.root.from
             _from = State(initialValue: responder)
             _to = State(initialValue: target == responder ? .codex : target)
             _workspacePath = State(initialValue: thread.workspacePath ?? "")
             _launchSplitAfterSave = State(initialValue: false)
+        case .exchange(let thread):
+            _template = State(initialValue: .custom)
+            let primary = SessionTimeline.mainClient(of: thread)
+            let receiver = thread.currentStage?.client ?? (primary == .codex ? .antigravity : .codex)
+            _from = State(initialValue: primary == receiver ? thread.latest.from : primary)
+            _to = State(initialValue: receiver)
+            _subject = State(initialValue: thread.subject)
         }
     }
 
     private var replyThread: ConversationThread? {
-        if case .reply(let thread) = draft { return thread }
+        if case .reply(let thread, _) = draft { return thread }
         return nil
     }
 
-    private var title: String { replyThread == nil ? "新建协作 / 启动 Workflow" : "写入阶段回执" }
-    private var bodyLabel: String { replyThread == nil ? "任务正文（Markdown）" : "回执内容（Markdown）" }
+    private var source: Packet? {
+        switch draft {
+        case .workflow(_, let parent): parent
+        case .reply(_, let original): original
+        case .exchange: nil
+        }
+    }
+
+    private var exchange: Bool { if case .exchange = draft { return true }; return false }
+    private var title: String { exchange ? "记录客户端消息" : (replyThread == nil ? (source == nil ? "新建会话" : "新建子会话") : "写入阶段回执") }
+    private var bodyLabel: String { exchange ? "消息原文" : (replyThread == nil ? "任务正文（Markdown）" : "回执内容（Markdown）") }
     private var trimmedSubject: String { subject.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var validationMessage: String? {
         if replyThread == nil && from == to { return "请选择不同的发起方和接收方。" }
+        if replyThread == nil, let first = template.makeSteps().first, first.client != to {
+            return "这个模板的第一位是 \(first.client.label)。要自定义接收方，请选择自由交接。"
+        }
         if replyThread == nil && (trimmedSubject.count > 160 || trimmedSubject.utf8.count > 1024) { return "标题最多 160 个字符。" }
         if text.utf8.count > BridgeStore.maxBodyBytes { return "正文最多 512 KiB（UTF-8）。" }
         return nil
@@ -103,12 +126,15 @@ struct ComposeView: View {
                 VStack(alignment: .leading, spacing: 15) {
                     if let thread = replyThread {
                         replyContext(thread)
+                    } else if exchange {
+                        Text(subject).workstationFont(14, weight: .semibold).lineLimit(2)
+                        routeFields
                     } else {
                         templateStrip
                         routeFields
                         subjectField
                     }
-                    contextSection
+                    if !exchange { contextSection }
                     bodyField
                     if let message = errorMessage ?? validationMessage {
                         Label(message, systemImage: "exclamationmark.circle")
@@ -124,8 +150,8 @@ struct ComposeView: View {
         }
         .foregroundStyle(colors.ink)
         .background(colors.canvas)
-        .frame(width: 680, height: replyThread == nil ? 650 : 540)
-        .onAppear { field = replyThread == nil ? .subject : .body }
+        .frame(width: 680, height: min(replyThread == nil && !exchange ? 650 : 540, max(440, (NSScreen.main?.visibleFrame.height ?? 800) - 108)))
+        .onAppear { field = replyThread == nil && !exchange ? .subject : .body }
         .onChange(of: subject) { errorMessage = nil }
         .onChange(of: text) { errorMessage = nil }
         .onChange(of: from) { errorMessage = nil }
@@ -141,9 +167,11 @@ struct ComposeView: View {
                 .background(colors.accentWash, in: RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).workstationFont(17, weight: .semibold)
-                Text(replyThread == nil ? "支持多阶段流水线、项目目录引用与一键抓取 Git Diff" : "提交回执后将自动推进工作流阶段")
+                Text(exchange ? "将客户端之间的提问或来信记入当前会话。请按实际收发方和原文填写。" : source.map { (replyThread == nil ? "分支起点 · " : "回复 · ") + SessionTimeline.summary($0.body) } ??
+                     (replyThread == nil ? "选择协作流程，或选择自由交接单独提问" : "提交回执后将自动推进工作流阶段"))
                     .workstationFont(11)
                     .foregroundStyle(colors.muted)
+                    .lineLimit(2)
             }
             Spacer()
         }
@@ -215,7 +243,7 @@ struct ComposeView: View {
                 .workstationFont(12, weight: .semibold)
                 .foregroundStyle(colors.accent)
                 .padding(.top, 14)
-            clientField("首轮接收方", selection: $to)
+            clientField(exchange ? "接收方" : "首轮接收方", selection: $to)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -381,7 +409,7 @@ struct ComposeView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            if replyThread == nil {
+            if replyThread == nil && !exchange {
                 Toggle("保存后立刻启动双拼并复制接力指令", isOn: $launchSplitAfterSave)
                     .toggleStyle(.checkbox)
                     .workstationFont(11.5)
@@ -391,7 +419,7 @@ struct ComposeView: View {
             Button("取消") { dismiss() }
                 .buttonStyle(WorkstationButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
-            Button(replyThread == nil ? "启动并保存" : "提交回执", action: saveDraft)
+            Button(exchange ? "记录消息" : (replyThread == nil ? "保存会话" : "提交回执"), action: saveDraft)
                 .buttonStyle(WorkstationButtonStyle(.primary))
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSave)

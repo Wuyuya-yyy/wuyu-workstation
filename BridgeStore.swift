@@ -2,9 +2,16 @@ import AppKit
 import Foundation
 
 enum Client: String, CaseIterable, Identifiable, Codable, Sendable {
-    case codex, antigravity, gemini, claude
+    case codex, antigravity, gemini, claude, dsh
 
     var id: String { rawValue }
+
+    // Group the two Google slots in the UI. Legacy IDs, explicit handoffs,
+    // historical model names and desktop app bindings remain addressable.
+    static let groups: [Client] = [.codex, .antigravity, .claude, .dsh]
+    var group: Client { self == .gemini ? .antigravity : self }
+    var groupName: String { group == .antigravity ? "Gemini · 反重力" : label }
+    var groupShortName: String { group == .antigravity ? "Gemini" : label }
 
     var label: String {
         switch self {
@@ -12,6 +19,7 @@ enum Client: String, CaseIterable, Identifiable, Codable, Sendable {
         case .antigravity: "Antigravity"
         case .gemini: "Gemini"
         case .claude: "Claude"
+        case .dsh: "DSH"
         }
     }
 
@@ -21,6 +29,7 @@ enum Client: String, CaseIterable, Identifiable, Codable, Sendable {
         case .antigravity: "AGY"
         case .gemini: "Gemini"
         case .claude: "Claude"
+        case .dsh: "DSH"
         }
     }
 
@@ -30,6 +39,7 @@ enum Client: String, CaseIterable, Identifiable, Codable, Sendable {
         case .antigravity: "Gemini 4 + 内置 Claude / 编排"
         case .gemini: "Ultra 多模态初读 / 独立视角"
         case .claude: "独立 Claude 桌面端"
+        case .dsh: "DeepSeek Harness · DeepSeek 官方运行端"
         }
     }
 
@@ -39,6 +49,7 @@ enum Client: String, CaseIterable, Identifiable, Codable, Sendable {
         case .antigravity: "com.google.antigravity"
         case .gemini: "com.google.GeminiMacOS"
         case .claude: "com.anthropic.claudefordesktop"
+        case .dsh: "com.deepseek.dsh"
         }
     }
 
@@ -95,6 +106,8 @@ enum Client: String, CaseIterable, Identifiable, Codable, Sendable {
             paths = ["/Applications/Gemini.app"]
         case .claude:
             paths = ["/Applications/Claude.app"]
+        case .dsh:
+            paths = ["\(home)/Applications/DeepSeek Harness.app", "/Applications/DeepSeek Harness.app"]
         }
         var results: [URL] = []
         if let byID = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
@@ -179,10 +192,11 @@ enum WorkflowTemplate: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var defaultFrom: Client { .codex }
+    var defaultFrom: Client { self == .implementReviewFix ? .antigravity : .codex }
 
     var defaultTo: Client {
         switch self {
+        case .implementReviewFix: .codex
         case .multimodalToCode: .gemini
         default: .antigravity
         }
@@ -309,6 +323,35 @@ enum WorkflowTemplate: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// A local handoff, a client's acknowledgement and a reply are three different facts.
+// These fields stay optional so that reading a 2.x mailbox never migrates it in place.
+enum PacketAuthor: String, Codable, Sendable { case user, agent }
+
+struct DeliveryRecord: Codable, Sendable, Equatable {
+    enum State: String, Codable, CaseIterable, Sendable {
+        case delivered, failed
+    }
+    let state: State
+    let date: Date
+    let detail: String?
+}
+
+/// Only completed, structured actions are retained. Commands, their output and
+/// internal reasoning never become timeline entries.
+struct RunSummary: Codable, Sendable, Equatable {
+    var commands = 0
+    var nonzeroExits = 0
+    var changedFiles: [String] = []
+
+    var label: String {
+        var parts = [String]()
+        if commands > 0 { parts.append("运行 \(commands) 条命令") }
+        if nonzeroExits > 0 { parts.append("\(nonzeroExits) 条非零退出") }
+        if !changedFiles.isEmpty { parts.append("改动 \(changedFiles.count) 个文件") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct Packet: Codable, Identifiable, Sendable {
     let id: UUID
     let createdAt: Date
@@ -326,9 +369,25 @@ struct Packet: Codable, Identifiable, Sendable {
     var templateId: String?
     var workflowSteps: [WorkflowStep]?
     var currentStepIndex: Int?
+    var parentPacketID: UUID?       // Only on the root of an independent sub-session.
+    var author: PacketAuthor?
+    var delivery: DeliveryRecord?
+    var executionFailure: String?    // A runner error isn't a failed delivery or a reply.
+    var runSummary: RunSummary?
+    var relay: RelayCheckpoint?
+    var relayRecord: RelayRecord?
 
     var effectiveThreadId: UUID { threadId ?? id }
     var effectiveStatus: PacketStatus { status ?? .open }
+    var senderLabel: String { author == .user ? "你" : (relayRecord?.actorName ?? from.label) }
+    var recipientLabel: String {
+        if let record = relayRecord {
+            if record.action == "parallel" { return "并行子会话" }
+            if record.target == nil { return "你" }
+            return record.nextName ?? record.target?.label ?? to.label
+        }
+        return to.label
+    }
 }
 
 struct ConversationThread: Identifiable, Encodable, Sendable {
@@ -346,6 +405,7 @@ struct ConversationThread: Identifiable, Encodable, Sendable {
     let currentStepIndex: Int?
 
     var subject: String { root.subject }
+    var parentPacketID: UUID? { root.parentPacketID }
     var updatedAt: Date { latest.createdAt }
     var isActive: Bool { status.isActive }
 
@@ -392,8 +452,14 @@ struct BridgeStore: Sendable {
         statusFilter: PacketStatus? = nil,
         query: String = ""
     ) throws -> [ConversationThread] {
-        let all = try list()
-        let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        Self.assemble(try list(), client: client, includeArchived: includeArchived, statusFilter: statusFilter, query: query)
+    }
+
+    static func assemble(
+        _ all: [Packet], client: Client? = nil, includeArchived: Bool = false,
+        statusFilter: PacketStatus? = nil, query: String = ""
+    ) -> [ConversationThread] {
+        let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
         func resolveRootID(for packet: Packet) -> UUID {
             if let tid = packet.threadId { return tid }
@@ -408,21 +474,21 @@ struct BridgeStore: Sendable {
         }
 
         var groups: [UUID: [Packet]] = [:]
-        for packet in all {
+        for packet in byID.values {
             groups[resolveRootID(for: packet), default: []].append(packet)
         }
 
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         var built: [ConversationThread] = groups.compactMap { rootID, packets in
-            let chronological = packets.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+            let chronological = chronological(packets)
             guard let first = chronological.first, let latest = chronological.last else { return nil }
             let root = byID[rootID] ?? first
 
             var participants: [Client] = []
             for p in chronological {
-                if !participants.contains(p.from) { participants.append(p.from) }
-                if !participants.contains(p.to) { participants.append(p.to) }
+                if p.author != .user && !participants.contains(p.from) { participants.append(p.from) }
+                if (p.relayRecord == nil || p.relayRecord?.target != nil), !participants.contains(p.to) { participants.append(p.to) }
             }
 
             let effectiveStatus = root.status ?? (chronological.count > 1 ? .replied : .open)
@@ -431,6 +497,8 @@ struct BridgeStore: Sendable {
             let waitingFor: Client?
             if !effectiveStatus.isActive {
                 waitingFor = nil
+            } else if let relay = root.relay, relay.lastPacketID == latest.id {
+                waitingFor = relay.next
             } else if !steps.isEmpty {
                 if let idx = stepIndex, steps.indices.contains(idx), steps[idx].completedPacketID == nil {
                     waitingFor = steps[idx].client
@@ -441,14 +509,14 @@ struct BridgeStore: Sendable {
                 waitingFor = latest.to
             }
 
-            let mergedWorkspace = chronological.reversed().compactMap { nonEmpty($0.workspacePath) }.first
+            let mergedWorkspace = chronological.reversed().compactMap(\.workspacePath).first { !$0.isEmpty }
             var mergedFiles: [String] = []
             for p in chronological {
                 for f in p.attachedFiles ?? [] where !f.isEmpty && !mergedFiles.contains(f) {
                     mergedFiles.append(f)
                 }
             }
-            let latestDiff = chronological.reversed().compactMap { nonEmpty($0.gitDiffSummary) }.first
+            let latestDiff = chronological.reversed().compactMap(\.gitDiffSummary).first { !$0.isEmpty }
 
             return ConversationThread(
                 id: root.id,
@@ -489,6 +557,26 @@ struct BridgeStore: Sendable {
         }
     }
 
+    /// Keep the source before its reply when two imported records share a timestamp.
+    /// Use a deterministic UUID tie break for unrelated messages, including malformed cycles.
+    static func chronological(_ packets: [Packet]) -> [Packet] {
+        let ordered = packets.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+        guard zip(ordered, ordered.dropFirst()).contains(where: { $0.createdAt == $1.createdAt }) else { return ordered }
+        let byID = Dictionary(ordered.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen = Set<UUID>()
+        var result = [Packet]()
+        for packet in ordered where !seen.contains(packet.id) {
+            var chain = [Packet]()
+            var cursor: Packet? = packet
+            while let item = cursor, item.createdAt == packet.createdAt, seen.insert(item.id).inserted {
+                chain.append(item)
+                cursor = (item.replyTo ?? item.parentPacketID).flatMap { byID[$0] }
+            }
+            result.append(contentsOf: chain.reversed())
+        }
+        return result
+    }
+
     func read(_ id: UUID) throws -> Packet {
         try prepareDirectory()
         return try readRecord(id)
@@ -504,10 +592,9 @@ struct BridgeStore: Sendable {
     }
 
     func currentPending(for client: Client? = nil) throws -> ConversationThread? {
-        let active = try threads(includeArchived: false).filter { $0.isActive }
+        let active = try threads(includeArchived: false).filter { $0.isActive && $0.root.relay == nil }
         if let client {
-            if let exact = active.first(where: { $0.waitingFor == client }) { return exact }
-            if let latestTo = active.first(where: { $0.latest.to == client }) { return latestTo }
+            return active.first(where: { $0.waitingFor == client })
         }
         return active.first
     }
@@ -521,36 +608,73 @@ struct BridgeStore: Sendable {
         attachedFiles: [String]? = nil,
         gitDiffSummary: String? = nil,
         templateId: String? = nil,
-        workflowSteps: [WorkflowStep]? = nil
+        workflowSteps: [WorkflowStep]? = nil,
+        parentPacketID: UUID? = nil,
+        author: PacketAuthor? = nil,
+        reservedID: UUID? = nil
     ) throws -> Packet {
-        let id = UUID()
-        let cleanedSteps: [WorkflowStep]? = {
-            guard var steps = workflowSteps, !steps.isEmpty else { return nil }
-            if steps[0].client == from, steps.count > 1 {
-                steps[0].completedPacketID = id
+        try withMailboxWriteLock {
+            if let parentPacketID { _ = try readRecord(parentPacketID) }
+            if author == .user, let first = workflowSteps?.first, first.client != to {
+                throw BridgeError("用户提交的新任务需要从工作流第一位成员开始。")
             }
-            return steps
-        }()
-        let initialStepIndex: Int? = {
-            guard let steps = cleanedSteps, !steps.isEmpty else { return nil }
-            return steps.firstIndex(where: { $0.completedPacketID == nil }) ?? 0
-        }()
-        return try save(
-            id: id,
-            from: from,
-            to: to,
-            subject: subject,
-            body: body,
-            replyTo: nil,
-            threadId: id,
-            status: .open,
-            workspacePath: normalizePath(workspacePath),
-            attachedFiles: normalizePaths(attachedFiles),
-            gitDiffSummary: nonEmpty(gitDiffSummary),
-            templateId: nonEmpty(templateId),
-            workflowSteps: cleanedSteps,
-            currentStepIndex: initialStepIndex
-        )
+            let id = reservedID ?? UUID()
+            let cleanedSteps: [WorkflowStep]? = {
+                guard var steps = workflowSteps, !steps.isEmpty else { return nil }
+                if steps[0].client == from, steps.count > 1, author != .user {
+                    steps[0].completedPacketID = id
+                }
+                return steps
+            }()
+            let initialStepIndex: Int? = {
+                guard let steps = cleanedSteps, !steps.isEmpty else { return nil }
+                return steps.firstIndex(where: { $0.completedPacketID == nil }) ?? 0
+            }()
+            return try save(
+                id: id,
+                from: from,
+                to: to,
+                subject: subject,
+                body: body,
+                replyTo: nil,
+                threadId: id,
+                status: .open,
+                workspacePath: normalizePath(workspacePath),
+                attachedFiles: normalizePaths(attachedFiles),
+                gitDiffSummary: nonEmpty(gitDiffSummary),
+                templateId: nonEmpty(templateId),
+                workflowSteps: cleanedSteps,
+                currentStepIndex: initialStepIndex,
+                parentPacketID: parentPacketID,
+                author: author
+            )
+        }
+    }
+
+    /// Start another exchange on this thread. This does not complete a workflow step.
+    func sendMessage(
+        in threadID: UUID, from: Client, to: Client, body: String,
+        author: PacketAuthor = .agent
+    ) throws -> Packet {
+        try withMailboxWriteLock {
+            let thread = try readThread(threadID)
+            guard thread.status != .archived else { throw BridgeError("请先恢复已归档的会话。") }
+            guard thread.root.relay?.isActive != true else { throw BridgeError("自动协作正在进行，请先暂停。") }
+            if let pending = thread.currentStage, pending.client != to {
+                throw BridgeError("当前工作流等待 \(pending.client.label)。若需并行交接，请新建子会话。")
+            }
+            let packet = try save(
+                id: UUID(), from: from, to: to, subject: thread.subject, body: body,
+                replyTo: nil, threadId: thread.id, status: nil, workspacePath: nil,
+                attachedFiles: nil, gitDiffSummary: nil, templateId: nil,
+                workflowSteps: nil, currentStepIndex: nil, author: author
+            )
+            var root = thread.root
+            root.status = .open
+            root.relay = nil
+            try commitRoot(root, adding: packet)
+            return packet
+        }
     }
 
     func reply(
@@ -560,87 +684,256 @@ struct BridgeStore: Sendable {
         nextTo: Client? = nil,
         markDone: Bool = false,
         workspacePath: String? = nil,
-        attachedFiles: [String]? = nil
+        attachedFiles: [String]? = nil,
+        runSummary: RunSummary? = nil,
+        relayCommit: RelayCommit? = nil
     ) throws -> Packet {
-        let thread = try readThread(id)
-        let original = try read(id)
-        var root = thread.root
+        try withMailboxWriteLock {
+            let thread = try readThread(id)
+            let original = try read(id)
+            var root = thread.root
+            if let change = relayCommit {
+                guard let current = root.relay, current.isActive, current.id == change.state.id,
+                      current.lastPacketID == id, current.next == from, current.turnCount + 1 == change.state.turnCount,
+                      current.plan == change.state.plan, thread.latest.id == id else {
+                    throw BridgeError("会话已经变化，拒绝把过期结果写到新的交接上。")
+                }
+            } else if root.relay?.isActive == true {
+                throw BridgeError("自动协作正在进行，请先暂停后再写入回执。")
+            }
 
-        let targetRecipient: Client
-        var updatedSteps = root.workflowSteps ?? []
-        var nextStepIndex = root.currentStepIndex
+            let targetRecipient: Client
+            var updatedSteps = root.workflowSteps ?? []
+            var nextStepIndex = root.currentStepIndex
 
-        if let explicitNext = nextTo {
-            targetRecipient = explicitNext
-        } else if !updatedSteps.isEmpty {
-            if let matchingIdx = updatedSteps.firstIndex(where: { $0.completedPacketID == nil && $0.client == from }) {
-                let pendingAfter = updatedSteps.indices.first { $0 > matchingIdx && updatedSteps[$0].completedPacketID == nil }
-                if let nextIdx = pendingAfter {
-                    targetRecipient = updatedSteps[nextIdx].client
-                    nextStepIndex = nextIdx
+            if let explicitNext = nextTo {
+                targetRecipient = explicitNext
+            } else if !updatedSteps.isEmpty {
+                if let matchingIdx = updatedSteps.firstIndex(where: { $0.completedPacketID == nil && $0.client == from }) {
+                    let pendingAfter = updatedSteps.indices.first { $0 > matchingIdx && updatedSteps[$0].completedPacketID == nil }
+                    if let nextIdx = pendingAfter {
+                        targetRecipient = updatedSteps[nextIdx].client
+                        nextStepIndex = nextIdx
+                    } else {
+                        targetRecipient = original.from == from ? root.from : original.from
+                        nextStepIndex = nil
+                    }
                 } else {
-                    targetRecipient = original.from == from ? root.from : original.from
-                    nextStepIndex = nil
+                    targetRecipient = original.from == from ? original.to : original.from
                 }
             } else {
-                targetRecipient = original.from == from ? original.to : original.from
+                guard from == original.to else {
+                    throw BridgeError("只有该交接的接收方（\(original.to.label)）可写入回执；如需转交他人，请指定 nextTo。")
+                }
+                targetRecipient = original.from
             }
-        } else {
-            guard from == original.to else {
-                throw BridgeError("只有该交接的接收方（\(original.to.label)）可写入回执；如需转交他人，请指定 nextTo。")
+
+            let effectiveTarget = targetRecipient == from ? (root.from == from ? root.to : root.from) : targetRecipient
+            let replyPacket = try save(
+                id: UUID(),
+                from: from,
+                to: effectiveTarget,
+                subject: root.subject,
+                body: body,
+                replyTo: original.id,
+                threadId: root.id,
+                status: nil,
+                workspacePath: normalizePath(workspacePath),
+                attachedFiles: normalizePaths(attachedFiles),
+                gitDiffSummary: nil,
+                templateId: nil,
+                workflowSteps: nil,
+                currentStepIndex: nil,
+                runSummary: runSummary,
+                relayRecord: relayCommit?.record
+            )
+
+            if !updatedSteps.isEmpty && relayCommit?.record.action != "blocked" {
+                if let idx = updatedSteps.firstIndex(where: { $0.completedPacketID == nil && $0.client == from }) {
+                    updatedSteps[idx].completedPacketID = replyPacket.id
+                    nextStepIndex = updatedSteps.firstIndex(where: { $0.completedPacketID == nil })
+                }
+                root.workflowSteps = updatedSteps
+                root.currentStepIndex = nextStepIndex
             }
-            targetRecipient = original.from
+            let allStepsComplete = !updatedSteps.isEmpty && updatedSteps.allSatisfy { $0.completedPacketID != nil }
+            root.status = (markDone || allStepsComplete) ? .done : .replied
+            if var change = relayCommit {
+                change.state.lastPacketID = replyPacket.id
+                root.relay = change.state
+                root.status = switch change.state.phase {
+                case .completed: .done
+                case .running: .inProgress
+                default: .open
+                }
+            } else { root.relay = nil }
+            try commitRoot(root, adding: replyPacket)
+
+            return replyPacket
         }
+    }
 
-        let effectiveTarget = targetRecipient == from ? (root.from == from ? root.to : root.from) : targetRecipient
-        let replyPacket = try save(
-            id: UUID(),
-            from: from,
-            to: effectiveTarget,
-            subject: root.subject,
-            body: body,
-            replyTo: original.id,
-            threadId: root.id,
-            status: nil,
-            workspacePath: normalizePath(workspacePath),
-            attachedFiles: normalizePaths(attachedFiles),
-            gitDiffSummary: nil,
-            templateId: nil,
-            workflowSteps: nil,
-            currentStepIndex: nil
-        )
-
-        if !updatedSteps.isEmpty {
-            if let idx = updatedSteps.firstIndex(where: { $0.completedPacketID == nil && $0.client == from }) {
-                updatedSteps[idx].completedPacketID = replyPacket.id
-                nextStepIndex = updatedSteps.firstIndex(where: { $0.completedPacketID == nil })
-            }
-            root.workflowSteps = updatedSteps
-            root.currentStepIndex = nextStepIndex
+    private func commitRoot(_ root: Packet, adding packet: Packet) throws {
+        do {
+            try writePacket(root, overwrite: true)
+        } catch {
+            // Only roll back the fresh UUID we just created under the writer lock.
+            try? FileManager.default.removeItem(at: packetURL(packet.id))
+            throw error
         }
-        let allStepsComplete = !updatedSteps.isEmpty && updatedSteps.allSatisfy { $0.completedPacketID != nil }
-        root.status = (markDone || allStepsComplete) ? .done : .replied
-        try writePacket(root, overwrite: true)
+    }
 
-        return replyPacket
+    /// This is reached only from a local user action. Neither MCP nor a change in
+    /// the mailbox is a trigger for launching a process.
+    func beginRelay(threadID: UUID, expectedLatest: UUID, plan: RelayPlan, resuming: Bool) throws -> RelayCheckpoint {
+        try withMailboxWriteLock {
+            let thread = try readThread(threadID)
+            guard thread.latest.id == expectedLatest && thread.status != .archived else {
+                throw BridgeError("会话已更新或已归档，请重新确认要交接的内容。")
+            }
+            try plan.validate(workspace: thread.workspacePath)
+            var root = thread.root
+            let state: RelayCheckpoint
+            if resuming {
+                guard var old = root.relay, [.paused, .failed].contains(old.phase),
+                      old.plan == plan, old.lastPacketID == expectedLatest, old.next != nil,
+                      old.turnCount < plan.maxTurns else { throw BridgeError("无法在原进度续跑，请重新发起自动协作。") }
+                old.phase = .running
+                old.updatedAt = Date()
+                old.note = nil
+                state = old
+            } else {
+                guard root.relay?.isActive != true else { throw BridgeError("已有自动协作正在运行。") }
+                let pending = thread.workflowSteps.filter { $0.completedPacketID == nil }
+                if !pending.isEmpty {
+                    guard plan.mode == .workflow, pending.first?.client == plan.lead,
+                          pending.allSatisfy({ plan.participants.contains($0.client) }) else {
+                        throw BridgeError("请按原有工作流的未完成阶段接力。")
+                    }
+                }
+                state = RelayCheckpoint(plan: plan, latest: thread.latest)
+            }
+            root.relay = state
+            root.status = .inProgress
+            try writePacket(root, overwrite: true)
+            return state
+        }
+    }
+
+    func suspendRelay(threadID: UUID, runID: UUID, failure: String? = nil) throws {
+        try withMailboxWriteLock {
+            var root = try readRecord(threadID)
+            guard var state = root.relay, state.id == runID, state.isActive else { return }
+            state.phase = failure == nil ? .paused : .failed
+            state.note = failure.map { String($0.prefix(520)) } ?? "已暂停。继续后从尚未完成的这一轮开始。"
+            state.updatedAt = Date()
+            root.relay = state
+            root.status = .open
+            try writePacket(root, overwrite: true)
+        }
+    }
+
+    func acceptBranches(threadID: UUID, state: RelayCheckpoint, branches: [RelayBranch]) throws {
+        try withMailboxWriteLock {
+            var root = try readRecord(threadID)
+            guard var current = root.relay, current.id == state.id, current.isActive,
+                  current.turnCount == state.turnCount, current.outstanding == branches,
+                  current.lastPacketID == state.lastPacketID, current.plan == state.plan,
+                  current.turnCount + branches.count < current.plan.maxTurns else {
+                throw BridgeError("并行任务的状态已更新，已暂停合并。")
+            }
+            for branch in branches {
+                let child = try readRecord(branch.id)
+                guard child.parentPacketID == current.lastPacketID,
+                      child.relay?.phase == .completed, child.to == branch.to else {
+                    throw BridgeError("仍有未完成的并行任务。")
+                }
+                if !current.participantsUsed.contains(branch.to) { current.participantsUsed.append(branch.to) }
+            }
+            current.turnCount += branches.count
+            current.outstanding = nil
+            current.received = branches.map(\.id)
+            current.updatedAt = Date()
+            current.question = "已收到 \(branches.count) 份独立复核，请核实并汇总交付。"
+            root.relay = current
+            try writePacket(root, overwrite: true)
+        }
+    }
+
+    @discardableResult
+    func recordDelivery(_ id: UUID, state: DeliveryRecord.State?, detail: String? = nil) throws -> Packet {
+        try withMailboxWriteLock {
+            let thread = try readThread(id)
+            var packet = try readRecord(id)
+            if state == .failed {
+                guard nonEmpty(detail) != nil else { throw BridgeError("请填写未送达原因。") }
+                guard !thread.messages.contains(where: { $0.replyTo == id && $0.from == packet.to }) else {
+                    throw BridgeError("接收方已回信，不能再标记为未送达。")
+                }
+            }
+            guard (detail?.utf8.count ?? 0) <= 2048 else { throw BridgeError("送达说明最多 2 KiB。") }
+            packet.delivery = state.map { DeliveryRecord(state: $0, date: Date(), detail: nonEmpty(detail)) }
+            try writePacket(packet, overwrite: true)
+            return packet
+        }
+    }
+
+    func updateExecution(for thread: ConversationThread, starting: Bool, failure: String? = nil) throws {
+        try withMailboxWriteLock {
+            let current = try readThread(thread.id)
+            guard current.root.relay?.isActive != true else { throw BridgeError("该任务正在自动接力。") }
+            if starting && (current.latest.id != thread.latest.id || current.waitingFor != .codex) {
+                throw BridgeError("会话已更新或当前没有等待 Codex 处理的消息，请检查最新一轮。")
+            }
+            var packet = try readRecord(thread.latest.id)
+            packet.executionFailure = nonEmpty(failure).map { String($0.prefix(320)) }
+            var root = current.root
+            if current.latest.id == packet.id && (starting || current.status == .inProgress) {
+                root.status = starting ? .inProgress : thread.status
+            }
+            if root.id == packet.id { root.executionFailure = packet.executionFailure }
+            else { try writePacket(packet, overwrite: true) }
+            try writePacket(root, overwrite: true)
+        }
     }
 
     func updateStatus(threadOrPacketId id: UUID, status: PacketStatus) throws -> Packet {
-        let thread = try readThread(id)
-        var root = thread.root
-        root.status = status
-        try writePacket(root, overwrite: true)
-        return root
+        try withMailboxWriteLock {
+            let thread = try readThread(id)
+            guard thread.root.relay?.isActive != true else { throw BridgeError("请先暂停自动协作，再更新会话状态。") }
+            var root = thread.root
+            if status != thread.status { root.relay = nil }
+            root.status = status
+            try writePacket(root, overwrite: true)
+            return root
+        }
     }
 
     func deleteThread(_ threadID: UUID) throws {
-        let thread = try readThread(threadID)
-        for packet in thread.messages {
-            let url = packetURL(packet.id)
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+        try withMailboxWriteLock {
+            let thread = try readThread(threadID)
+            guard thread.root.relay?.isActive != true else { throw BridgeError("请先暂停自动协作，再删除会话。") }
+            for packet in thread.messages {
+                let url = packetURL(packet.id)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
             }
         }
+    }
+
+    // The GUI, CLI and MCP servers are separate processes. Serialize read-modify-write
+    // operations so a simultaneous receipt cannot erase workflow progress or vice versa.
+    private func withMailboxWriteLock<T>(_ body: () throws -> T) throws -> T {
+        try prepareDirectory()
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw BridgeError("无法打开工作站目录。") }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0 {
+            if errno != EINTR { throw BridgeError("无法锁定工作站目录。") }
+        }
+        defer { flock(descriptor, LOCK_UN) }
+        return try body()
     }
 
     private func readRecord(_ id: UUID) throws -> Packet {
@@ -680,7 +973,11 @@ struct BridgeStore: Sendable {
         gitDiffSummary: String?,
         templateId: String?,
         workflowSteps: [WorkflowStep]?,
-        currentStepIndex: Int?
+        currentStepIndex: Int?,
+        parentPacketID: UUID? = nil,
+        author: PacketAuthor? = nil,
+        runSummary: RunSummary? = nil,
+        relayRecord: RelayRecord? = nil
     ) throws -> Packet {
         let title = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         guard from != to else { throw BridgeError("请选择不同的发送方和接收方。") }
@@ -708,7 +1005,11 @@ struct BridgeStore: Sendable {
             gitDiffSummary: gitDiffSummary,
             templateId: templateId,
             workflowSteps: workflowSteps,
-            currentStepIndex: currentStepIndex
+            currentStepIndex: currentStepIndex,
+            parentPacketID: parentPacketID,
+            author: author,
+            runSummary: runSummary,
+            relayRecord: relayRecord
         )
         try writePacket(packet, overwrite: false)
         return packet
@@ -717,6 +1018,7 @@ struct BridgeStore: Sendable {
     private func writePacket(_ packet: Packet, overwrite: Bool) throws {
         try prepareDirectory()
         let data = try Self.encoder().encode(packet)
+        guard data.count <= Self.maxRecordBytes else { throw BridgeError("交接记录过大，请减少附件或改动摘要。") }
         let temporary = directory.appendingPathComponent(".\(packet.id.uuidString).\(UUID().uuidString.prefix(6)).tmp")
         guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw BridgeError("无法写入本地收件箱。")

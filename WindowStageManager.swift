@@ -273,6 +273,9 @@ final class WindowStageManager: ObservableObject {
         guard let visible = targetScreen?.visibleFrame else {
             return CGRect(x: 0, y: 0, width: 1440, height: 840)
         }
+        // A transient overlay occupies no layout space. Respect macOS menu bar,
+        // Dock, notch and external display origin via visibleFrame.
+        if !reserveBar || DockReveal.enabled() { return visible }
         let m = Self.barMargin
         var leftInset = m
         var rightInset = m
@@ -280,11 +283,15 @@ final class WindowStageManager: ObservableObject {
         var bottomInset = m
 
         if reserveBar {
+            let compact = UserDefaults.standard.object(forKey: "workstation.hud.compact") as? Bool ?? true
+            let bar = CapsuleGeometry.saved(edge: edge, visible: visible, fallback: metrics)
+            let size = edge.isVertical ? (compact ? bar.width : metrics.verticalWidth) : (compact ? bar.height : metrics.horizontalHeight)
+            let inset = size + m * 2
             switch edge {
-            case .top: topInset = metrics.horizontalHeight + m * 2
-            case .bottom: bottomInset = metrics.horizontalHeight + m * 2
-            case .left: leftInset = metrics.verticalWidth + m * 2
-            case .right: rightInset = metrics.verticalWidth + m * 2
+            case .top: topInset = inset
+            case .bottom: bottomInset = inset
+            case .left: leftInset = inset
+            case .right: rightInset = inset
             }
         }
 
@@ -328,7 +335,7 @@ final class WindowStageManager: ObservableObject {
     ) {
         let layout = StageLayout.single(client)
         let canvas = stageCanvasFrame(edge: edge, on: screen, reserveBar: reserveBar)
-        applyLayout(layout, slots: [(client, canvas)], afterPlace: afterPlace, completion: completion)
+        applyLayout(layout, slots: [(client, canvas)], on: screen, afterPlace: afterPlace, completion: completion)
     }
 
     func applySplitTwo(
@@ -348,7 +355,7 @@ final class WindowStageManager: ObservableObject {
         let rightWidth = canvas.width - gap - leftWidth
         let leftRect = CGRect(x: canvas.minX, y: canvas.minY, width: leftWidth, height: canvas.height)
         let rightRect = CGRect(x: canvas.minX + leftWidth + gap, y: canvas.minY, width: rightWidth, height: canvas.height)
-        applyLayout(layout, slots: [(left, leftRect), (right, rightRect)], afterPlace: afterPlace, completion: completion)
+        applyLayout(layout, slots: [(left, leftRect), (right, rightRect)], on: screen, afterPlace: afterPlace, completion: completion)
     }
 
     func applySplitThree(
@@ -373,12 +380,13 @@ final class WindowStageManager: ObservableObject {
         let topRightRect = CGRect(x: canvas.minX + leftWidth + gap, y: canvas.minY + bottomHeight + gap, width: rightWidth, height: halfHeight)
         let bottomRightRect = CGRect(x: canvas.minX + leftWidth + gap, y: canvas.minY, width: rightWidth, height: bottomHeight)
 
-        applyLayout(layout, slots: [(primary, leftRect), (topRight, topRightRect), (bottomRight, bottomRightRect)], afterPlace: afterPlace, completion: completion)
+        applyLayout(layout, slots: [(primary, leftRect), (topRight, topRightRect), (bottomRight, bottomRightRect)], on: screen, afterPlace: afterPlace, completion: completion)
     }
 
     private func applyLayout(
         _ layout: StageLayout,
         slots: [(Client, CGRect)],
+        on screen: NSScreen?,
         afterPlace: (@MainActor () -> Void)?,
         completion: @escaping @MainActor (String, Bool) -> Void
     ) {
@@ -394,10 +402,15 @@ final class WindowStageManager: ObservableObject {
             // Place secondary windows first, primary window last so primary ends up focused
             let orderedSlots = Array(slots.reversed())
             var movedWindows: [(pid: pid_t, window: AXUIElement, rect: CGRect)] = []
+            var slotTargets: [(client: Client, pid: pid_t)] = []
 
             for (client, appKitRect) in orderedSlots {
                 if let existing = runningApplication(for: client) {
-                    // SILKY FAST PATH: For already-running apps, position/size BEFORE raising to front
+                    if existing.isHidden {
+                        existing.unhide()
+                    }
+                    var placedThisSlot = false
+                    // SILKY FAST PATH: For already-running apps with a window, position/size BEFORE raising to front
                     // (and skip AX resize entirely if already within 5pt of target rect -> zero flicker!).
                     if trusted, let window = primaryStandardWindow(pid: existing.processIdentifier) {
                         let alreadyAligned = isWindowAligned(window, to: appKitRect, tolerance: 5)
@@ -406,16 +419,25 @@ final class WindowStageManager: ObservableObject {
                             movedWindows.append((existing.processIdentifier, window, appKitRect))
                         }
                         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                        placedThisSlot = true
                         placedCount += 1
                     }
-                    _ = await launchAndActivate(client: client)
-                    if trusted, placedCount == 0 || primaryStandardWindow(pid: existing.processIdentifier) == nil {
-                        if let window = await waitForStandardWindow(pid: existing.processIdentifier) {
+
+                    let activeApp = await launchAndActivate(client: client) ?? existing
+                    let pid = activeApp.processIdentifier
+                    slotTargets.append((client, pid))
+
+                    // Per-slot fallback: if the running app had 0 open windows (e.g. closed with red X
+                    // while process stayed alive, common in Electron apps like Antigravity), reopen a window
+                    // and place it accurately.
+                    if trusted, !placedThisSlot {
+                        if let window = await ensureStandardWindow(for: client, pid: pid) {
                             if !isWindowAligned(window, to: appKitRect, tolerance: 5) {
-                                placeAXWindow(pid: existing.processIdentifier, window: window, appKitRect: appKitRect)
-                                movedWindows.append((existing.processIdentifier, window, appKitRect))
+                                placeAXWindow(pid: pid, window: window, appKitRect: appKitRect)
+                                movedWindows.append((pid, window, appKitRect))
                             }
                             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                            placedThisSlot = true
                             placedCount += 1
                         }
                     }
@@ -424,8 +446,10 @@ final class WindowStageManager: ObservableObject {
                         missing.append(client.label)
                         continue
                     }
-                    if trusted, let window = await waitForStandardWindow(pid: app.processIdentifier) {
+                    slotTargets.append((client, app.processIdentifier))
+                    if trusted, let window = await waitForStandardWindow(pid: app.processIdentifier, maxAttempts: 35, intervalMs: 120) {
                         placeAXWindow(pid: app.processIdentifier, window: window, appKitRect: appKitRect)
+                        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
                         movedWindows.append((app.processIdentifier, window, appKitRect))
                         placedCount += 1
                     }
@@ -443,6 +467,18 @@ final class WindowStageManager: ObservableObject {
                 }
             }
 
+            var stageHidden: [String] = []
+            if trusted && slots.count > 1 && isStageManagerEnabled() {
+                if movedWindows.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+                for target in slotTargets where !isProcessVisibleOnStage(pid: target.pid, on: screen) {
+                    if !stageHidden.contains(target.client.label) {
+                        stageHidden.append(target.client.label)
+                    }
+                }
+            }
+
             afterPlace?()
             refreshStatus()
 
@@ -453,6 +489,8 @@ final class WindowStageManager: ObservableObject {
                     ? "尚未授权分屏权限：请在「设备控制和数据访问」先用 − 移除旧条目，再拖入 ~/Applications/无语工作站.app。"
                     : "已切换到 \(layout.label)（授予分屏权限后可自动贴合画布）。"
                 completion(msg, slots.count > 1)
+            } else if !stageHidden.isEmpty {
+                completion("「台前调度」将 \(stageHidden.joined(separator: "、")) 收入了侧栏：按住 Shift 点一下它的图标即可并入当前分屏，或关闭「台前调度」。", true)
             } else if placedCount >= slots.count {
                 completion("已切换：\(layout.label)。", false)
             } else if placedCount > 0 {
@@ -493,10 +531,143 @@ final class WindowStageManager: ObservableObject {
         }
     }
 
-    private func waitForStandardWindow(pid: pid_t) async -> AXUIElement? {
-        for _ in 0..<25 {
+    private func ensureStandardWindow(for client: Client, pid: pid_t) async -> AXUIElement? {
+        // 1) Wait briefly in case openApplication itself already reopened a window
+        if let window = await waitForStandardWindow(pid: pid, maxAttempts: 4, intervalMs: 90) {
+            return window
+        }
+
+        // 2) Ask LaunchServices to reopen the already-running app (sends kAEReopenApplication without Automation prompts)
+        if let url = client.resolvedAppURL() {
+            reopenViaOpenCommand(url: url)
+            if let window = await waitForStandardWindow(pid: pid, maxAttempts: 7, intervalMs: 100) {
+                return window
+            }
+        }
+
+        // 3) Last resort for 0-window background Electron/macOS apps: click File -> New Window via Accessibility
+        if triggerNewWindowMenuItem(pid: pid) {
+            return await waitForStandardWindow(pid: pid, maxAttempts: 25, intervalMs: 120)
+        }
+        return nil
+    }
+
+    private func reopenViaOpenCommand(url: URL) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-a", url.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+    }
+
+    private func triggerNewWindowMenuItem(pid: pid_t) -> Bool {
+        let appElement = AXUIElementCreateApplication(pid)
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarObj = menuBarRef,
+              CFGetTypeID(menuBarObj) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let menuBar = unsafeDowncast(menuBarObj, to: AXUIElement.self)
+        var topItemsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &topItemsRef) == .success,
+              let topItems = topItemsRef as? [AXUIElement] else {
+            return false
+        }
+
+        let fileMenuNames: Set<String> = ["file", "文件"]
+        let newWindowPriority = [
+            "new window",
+            "新建窗口",
+            "打开应用",
+            "open window",
+            "show main window",
+            "发起新对话",
+            "新聊天",
+        ]
+
+        for topItem in topItems {
+            var titleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(topItem, kAXTitleAttribute as CFString, &titleRef) == .success,
+                  let title = titleRef as? String,
+                  fileMenuNames.contains(title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                continue
+            }
+            var submenusRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(topItem, kAXChildrenAttribute as CFString, &submenusRef) == .success,
+                  let submenus = submenusRef as? [AXUIElement],
+                  let menu = submenus.first else {
+                continue
+            }
+            var menuItemsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &menuItemsRef) == .success,
+                  let menuItems = menuItemsRef as? [AXUIElement] else {
+                continue
+            }
+
+            var candidates: [(priority: Int, item: AXUIElement)] = []
+            for item in menuItems {
+                var itemTitleRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(item, kAXTitleAttribute as CFString, &itemTitleRef) == .success,
+                      let rawTitle = itemTitleRef as? String else {
+                    continue
+                }
+                let normalized = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let idx = newWindowPriority.firstIndex(of: normalized) {
+                    var enabledRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+                       let enabled = enabledRef as? Bool, !enabled {
+                        continue
+                    }
+                    candidates.append((idx, item))
+                }
+            }
+            if let best = candidates.min(by: { $0.priority < $1.priority }) {
+                return AXUIElementPerformAction(best.item, kAXPressAction as CFString) == .success
+            }
+        }
+        return false
+    }
+
+    private func isStageManagerEnabled() -> Bool {
+        UserDefaults(suiteName: "com.apple.WindowManager")?.bool(forKey: "GloballyEnabled") == true
+    }
+
+    private func isProcessVisibleOnStage(pid: pid_t, on screen: NSScreen?) -> Bool {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080
+        let targetFrame = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.frame
+            ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let targetCGFrame = CGRect(
+            x: targetFrame.origin.x,
+            y: primaryHeight - targetFrame.maxY,
+            width: targetFrame.width,
+            height: targetFrame.height
+        )
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+            return true
+        }
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            guard layer == 0 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+            if bounds.width >= 260, bounds.height >= 200 {
+                let intersection = bounds.intersection(targetCGFrame)
+                if !intersection.isNull, intersection.width >= 180, intersection.height >= 160 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func waitForStandardWindow(pid: pid_t, maxAttempts: Int = 25, intervalMs: Int = 100) async -> AXUIElement? {
+        for _ in 0..<maxAttempts {
             if let window = primaryStandardWindow(pid: pid) { return window }
-            try? await Task.sleep(for: .milliseconds(100))
+            try? await Task.sleep(for: .milliseconds(intervalMs))
         }
         return nil
     }
@@ -523,18 +694,52 @@ final class WindowStageManager: ObservableObject {
         var windowsRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
            let list = windowsRef as? [AXUIElement] {
-            return list.first(where: { isStandardWindow($0) }) ?? list.first
+            let standard = list.filter { isStandardWindow($0) }
+            if let visible = standard.first(where: { !isMinimized($0) }) { return visible }
+            if let anyStandard = standard.first { return anyStandard }
+            return list.first(where: { isResizablePrimaryFallback($0) })
         }
         return nil
     }
 
+    private func isMinimized(_ element: AXUIElement) -> Bool {
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let minimized = minRef as? Bool {
+            return minimized
+        }
+        return false
+    }
+
     private func isStandardWindow(_ element: AXUIElement) -> Bool {
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String,
+           role != (kAXWindowRole as String) {
+            return false
+        }
         var subroleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
            let subrole = subroleRef as? String {
             return subrole == (kAXStandardWindowSubrole as String)
         }
-        return true
+        return isResizablePrimaryFallback(element)
+    }
+
+    private func isResizablePrimaryFallback(_ element: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &settable) == .success,
+              settable.boolValue else {
+            return false
+        }
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let s = sizeRef else {
+            return false
+        }
+        var size = CGSize.zero
+        AXValueGetValue(unsafeDowncast(s, to: AXValue.self), .cgSize, &size)
+        return size.width >= 180 && size.height >= 140
     }
 
     private func isWindowAligned(_ window: AXUIElement, to appKitRect: CGRect, tolerance: CGFloat) -> Bool {

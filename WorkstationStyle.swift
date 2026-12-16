@@ -25,7 +25,7 @@ enum WorkstationAppearance: String, CaseIterable, Identifiable {
     }
 
     static func saved(in defaults: UserDefaults) -> Self {
-        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .dark
+        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .light
     }
 }
 
@@ -246,7 +246,7 @@ final class WorkstationThemeStore: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.appearance = WorkstationAppearance.saved(in: defaults)
         let savedPreset = defaults.string(forKey: WorkstationThemePreset.preferenceKey)
-            .flatMap(WorkstationThemePreset.init(rawValue:)) ?? .gruvboxMaterial
+            .flatMap(WorkstationThemePreset.init(rawValue:)) ?? .default
         self.preset = savedPreset
         self.contrast = defaults.string(forKey: WorkstationContrast.preferenceKey)
             .flatMap(WorkstationContrast.init(rawValue:)) ?? .standard
@@ -344,77 +344,29 @@ struct ClientGlyph: View {
     let client: Client?
     let size: CGFloat
 
+    private static let marks: [Client: NSImage] = {
+        let names: [Client: String] = [.codex: "CodexMark", .antigravity: "AntigravityMark", .gemini: "GeminiMark",
+                                      .claude: "ClaudeMark", .dsh: "DeepSeekMark"]
+        return names.compactMapValues { name in
+            guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { return nil }
+            guard let image = NSImage(contentsOf: url) else { return nil }
+            image.size = NSSize(width: 16, height: 16)
+            image.isTemplate = true
+            return image
+        }
+    }()
+
     var body: some View {
         Group {
-            switch client {
-            case .codex:
-                outline(Self.cloudTerminal)
-            case .antigravity:
-                outline(Self.arch)
-            case .gemini:
-                outline(Self.sparkle)
-            case .claude:
-                outline(Self.sunburst)
-            case nil:
-                Image(systemName: "tray.full")
-                    .font(.system(size: size * 0.88, weight: .medium))
+            if let client, let mark = Self.marks[client] {
+                Image(nsImage: mark).renderingMode(.template).resizable().interpolation(.high).scaledToFit()
+                    .padding(size * (client == .gemini || client == .claude ? 0.018 : 0.056))
+            } else {
+                Image(systemName: "tray.full").font(.system(size: size * 0.88, weight: .medium))
             }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-    }
-
-    private func outline(_ path: Path) -> some View {
-        let scale = size / 16
-        return path
-            .applying(CGAffineTransform(scaleX: scale, y: scale))
-            .stroke(style: StrokeStyle(lineWidth: 1.35 * scale, lineCap: .round, lineJoin: .round))
-    }
-
-    private static let cloudTerminal = Path { path in
-        path.move(to: CGPoint(x: 4.4, y: 12.9))
-        path.addCurve(to: CGPoint(x: 1.7, y: 10.2), control1: CGPoint(x: 2.9, y: 12.9), control2: CGPoint(x: 1.7, y: 11.7))
-        path.addCurve(to: CGPoint(x: 3.6, y: 7.6), control1: CGPoint(x: 1.7, y: 9), control2: CGPoint(x: 2.5, y: 7.9))
-        path.addCurve(to: CGPoint(x: 7.5, y: 3.4), control1: CGPoint(x: 3.7, y: 5.2), control2: CGPoint(x: 5.4, y: 3.4))
-        path.addCurve(to: CGPoint(x: 11.2, y: 5.7), control1: CGPoint(x: 9.2, y: 3.4), control2: CGPoint(x: 10.5, y: 4.4))
-        path.addCurve(to: CGPoint(x: 14.3, y: 9), control1: CGPoint(x: 12.9, y: 5.6), control2: CGPoint(x: 14.3, y: 7.1))
-        path.addCurve(to: CGPoint(x: 10.9, y: 12.9), control1: CGPoint(x: 14.3, y: 11.1), control2: CGPoint(x: 12.8, y: 12.9))
-        path.closeSubpath()
-
-        path.move(to: CGPoint(x: 5.2, y: 7.6))
-        path.addLine(to: CGPoint(x: 6.9, y: 9))
-        path.addLine(to: CGPoint(x: 5.2, y: 10.4))
-        path.move(to: CGPoint(x: 8.5, y: 10.4))
-        path.addLine(to: CGPoint(x: 10.7, y: 10.4))
-    }
-
-    private static let arch = Path { path in
-        path.move(to: CGPoint(x: 2.0, y: 13.0))
-        path.addCurve(to: CGPoint(x: 8.0, y: 3.0), control1: CGPoint(x: 4.8, y: 10.8), control2: CGPoint(x: 5.4, y: 3.0))
-        path.addCurve(to: CGPoint(x: 14.0, y: 13.0), control1: CGPoint(x: 10.6, y: 3.0), control2: CGPoint(x: 11.2, y: 10.8))
-    }
-
-    private static let sparkle = Path { path in
-        path.move(to: CGPoint(x: 8, y: 1.6))
-        path.addQuadCurve(to: CGPoint(x: 14.4, y: 8), control: CGPoint(x: 9.2, y: 6.8))
-        path.addQuadCurve(to: CGPoint(x: 8, y: 14.4), control: CGPoint(x: 9.2, y: 9.2))
-        path.addQuadCurve(to: CGPoint(x: 1.6, y: 8), control: CGPoint(x: 6.8, y: 9.2))
-        path.addQuadCurve(to: CGPoint(x: 8, y: 1.6), control: CGPoint(x: 6.8, y: 6.8))
-        path.closeSubpath()
-    }
-
-    private static let sunburst = Path { path in
-        let cx = 8.0
-        let cy = 8.0
-        for i in 0..<8 {
-            let angle = Double(i) * (.pi / 4.0)
-            let x1 = cx + cos(angle) * 2.1
-            let y1 = cy + sin(angle) * 2.1
-            let x2 = cx + cos(angle) * 6.0
-            let y2 = cy + sin(angle) * 6.0
-            path.move(to: CGPoint(x: x1, y: y1))
-            path.addLine(to: CGPoint(x: x2, y: y2))
-        }
     }
 }
 
@@ -481,6 +433,21 @@ struct WorkstationPalette: Sendable {
         bg.blended(with: acc, amount: dark ? 0.20 : 0.14).color
     }
     var success: Color { tone(0x1E8750, 0x7EC699) }
+    var returnLine: Color { tone(0x147D70, 0x58CEB5) }
+    var trunk: Color { tone(0xD77958, 0xE89A74) }
+    var replyHighlight: Color { tone(0x107AE8, 0x62A6FA) }
+    var inspector: Color { bg.blended(with: fg, amount: dark ? 0.026 : 0.018).color }
+    var conversation: Color { dark ? bg.color : bg.blended(with: white, amount: 0.8).color }
+
+    func signal(_ client: Client) -> Color {
+        switch client {
+        case .codex: returnLine
+        case .antigravity: tone(0x5B69D8, 0x9FAAFF)
+        case .gemini: tone(0x3767CB, 0x82A7FF)
+        case .claude: tone(0xC96442, 0xF5906B)
+        case .dsh: tone(0x3766E9, 0x82A9FF)
+        }
+    }
     var successWash: Color { bg.blended(with: RGBColor(hex: dark ? 0x7EC699 : 0x1E8750), amount: dark ? 0.18 : 0.13).color }
     var warning: Color { tone(0xC26A1A, 0xE7A45B) }
     var warningWash: Color { bg.blended(with: RGBColor(hex: dark ? 0xE7A45B : 0xC26A1A), amount: dark ? 0.20 : 0.14).color }
@@ -492,6 +459,7 @@ struct WorkstationPalette: Sendable {
         case .antigravity: tone(0x7647D4, 0xC29CFF)
         case .gemini: tone(0x1E7AE6, 0x6DB8FF)
         case .claude: tone(0xD65D3B, 0xEF8D6B)
+        case .dsh: tone(0x3766E9, 0x82A9FF)
         case nil: accent
         }
     }
@@ -502,6 +470,7 @@ struct WorkstationPalette: Sendable {
         case .antigravity: bg.blended(with: RGBColor(hex: dark ? 0xC29CFF : 0x7647D4), amount: dark ? 0.20 : 0.13).color
         case .gemini: bg.blended(with: RGBColor(hex: dark ? 0x6DB8FF : 0x1E7AE6), amount: dark ? 0.20 : 0.13).color
         case .claude: bg.blended(with: RGBColor(hex: dark ? 0xEF8D6B : 0xD65D3B), amount: dark ? 0.20 : 0.13).color
+        case .dsh: bg.blended(with: RGBColor(hex: dark ? 0x82A9FF : 0x3766E9), amount: dark ? 0.20 : 0.13).color
         case nil: accentWash
         }
     }

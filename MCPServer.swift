@@ -30,7 +30,7 @@ struct MCPServer: Sendable {
             return okResponse(id: id!, result: [
                 "protocolVersion": requestedVersion,
                 "capabilities": ["tools": ["listChanged": false]],
-                "serverInfo": ["name": "wuyu-workstation", "version": "2.1.0"],
+                "serverInfo": ["name": "wuyu-workstation", "version": "3.1.0"],
             ])
         case "ping":
             return okResponse(id: id!, result: [:])
@@ -63,7 +63,7 @@ struct MCPServer: Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "client": ["type": "string", "enum": clientEnum, "description": "可选：按当前客户端过滤（codex / antigravity / gemini / claude）。"],
+                        "client": ["type": "string", "enum": clientEnum, "description": "可选：按当前客户端过滤（codex / antigravity / gemini / claude / dsh）。"],
                     ],
                 ],
             ],
@@ -92,7 +92,7 @@ struct MCPServer: Sendable {
             ],
             [
                 "name": "wuyu_create_workflow",
-                "description": "在无语工作站创建一条新的多模型协作工作流或单次交接，支持附带工作区路径、关键文件路径、自动抓取 Git Diff 摘要以及预设多阶段流水线。",
+                "description": "在无语工作站创建一条新交接。可传 parent_packet_id 从指定消息分出独立子会话，子会话的回执不会推进父会话的步骤。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -104,13 +104,41 @@ struct MCPServer: Sendable {
                         "workspace_path": ["type": "string"],
                         "attached_files": ["type": "array", "items": ["type": "string"]],
                         "capture_git_diff": ["type": "boolean"],
+                        "parent_packet_id": ["type": "string", "description": "父会话中分支起点的消息 UUID。"],
                     ],
                     "required": ["from", "to", "subject", "body"],
                 ],
             ],
             [
+                "name": "wuyu_send_message",
+                "description": "在现有会话内发起一条新的提问或交接，不推进步骤。仅在本地黑板写入，不代表对端已收到。回复已有消息请使用 wuyu_submit_reply。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "thread_id": ["type": "string"],
+                        "from": ["type": "string", "enum": clientEnum],
+                        "to": ["type": "string", "enum": clientEnum],
+                        "body": ["type": "string"],
+                    ],
+                    "required": ["thread_id", "from", "to", "body"],
+                ],
+            ],
+            [
+                "name": "wuyu_set_delivery",
+                "description": "按消息 ID 记录送达反馈。仅在接收端确实读取了消息时用 delivered，确有投递错误时用 failed 并写明原因。没回信不等于失败。pending 撤销标记。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "id": ["type": "string"],
+                        "state": ["type": "string", "enum": ["delivered", "failed", "pending"]],
+                        "detail": ["type": "string"],
+                    ],
+                    "required": ["id", "state"],
+                ],
+            ],
+            [
                 "name": "wuyu_submit_reply",
-                "description": "向无语工作站提交阶段回执或协作产出。如省略 id，将自动回复当前待处理的活跃线程；如有预设工作流阶段，会自动流转给下一阶段负责端。",
+                "description": "向无语工作站提交阶段回执。id 填要回复的那条消息 ID，通常是最新消息 ID。省略 id 时回复当前等待你的会话。有预设步骤时自动流转。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -174,12 +202,14 @@ struct MCPServer: Sendable {
                     for f in snapshot.changedFiles where !files.contains(f) { files.append(f) }
                 }
                 let steps = template.makeSteps()
+                let parent = try args["parent_packet_id"].map { try requiredUUID($0, field: "parent_packet_id") }
                 let saved = try store.send(
                     from: from, to: to, subject: subject, body: body,
                     workspacePath: workspace, attachedFiles: files.isEmpty ? nil : files,
                     gitDiffSummary: diffSummary,
                     templateId: template == .custom ? nil : template.rawValue,
-                    workflowSteps: steps.isEmpty ? nil : steps
+                    workflowSteps: steps.isEmpty ? nil : steps,
+                    parentPacketID: parent
                 )
                 let thread = try store.readThread(saved.id)
                 output = try jsonString([
@@ -189,13 +219,29 @@ struct MCPServer: Sendable {
                     "waitingFor": thread.waitingFor?.rawValue ?? saved.to.rawValue,
                     "subject": saved.subject,
                 ])
+            case "wuyu_send_message":
+                guard let body = args["body"] as? String else { throw BridgeError("缺少 body 字段。") }
+                let packet = try store.sendMessage(
+                    in: requiredUUID(args["thread_id"], field: "thread_id"),
+                    from: requiredClient(args["from"], field: "from"),
+                    to: requiredClient(args["to"], field: "to"), body: body
+                )
+                output = try jsonString(["status": "queued", "packetId": packet.id.uuidString, "threadId": packet.effectiveThreadId.uuidString])
+            case "wuyu_set_delivery":
+                let id = try requiredUUID(args["id"], field: "id")
+                guard let state = args["state"] as? String,
+                      state == "pending" || DeliveryRecord.State(rawValue: state) != nil else {
+                    throw BridgeError("state 须为 delivered、failed 或 pending。")
+                }
+                let packet = try store.recordDelivery(id, state: DeliveryRecord.State(rawValue: state), detail: args["detail"] as? String)
+                output = try jsonString(["packetId": packet.id.uuidString, "state": state])
             case "wuyu_submit_reply":
                 let from = try requiredClient(args["from"], field: "from")
                 guard let body = args["body"] as? String else { throw BridgeError("缺少 body 字段。") }
                 let targetID: UUID
                 if let rawID = args["id"] as? String, !rawID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     targetID = try requiredUUID(rawID, field: "id")
-                } else if let pending = try store.currentPending(for: from) {
+                } else if let pending = try store.currentPending(for: from), pending.waitingFor == from {
                     targetID = pending.latest.id
                 } else {
                     throw BridgeError("未提供 id，且当前没有等待 \(from.label) 处理的活跃线程。")
@@ -242,6 +288,8 @@ struct MCPServer: Sendable {
         ]
         if let waiting = thread.waitingFor { lines.append("- 当前等待处理方：**\(waiting.label)**（`\(waiting.rawValue)`）") }
         if let ws = thread.workspacePath { lines.append("- 工作区目录：`\(ws)`") }
+        if let parentID = thread.parentPacketID { lines.append("- 父消息 ID：\(parentID.uuidString)") }
+        if let state = thread.root.relay { lines.append("- 自动接力：\(state.phase.title) · 已完成 \(state.turnCount) 轮") }
         if !thread.attachedFiles.isEmpty {
             lines.append("- 关联文件：\n" + thread.attachedFiles.map { "  - `\($0)`" }.joined(separator: "\n"))
         }
@@ -256,7 +304,15 @@ struct MCPServer: Sendable {
         lines.append("\n## 对话记录（共 \(thread.messages.count) 轮）")
         let fmt = ISO8601DateFormatter()
         for (idx, msg) in thread.messages.enumerated() {
-            lines.append("\n### 第 \(idx + 1) 轮 · \(msg.from.label) → \(msg.to.label)（\(fmt.string(from: msg.createdAt)) · ID: `\(msg.id.uuidString)`）")
+            lines.append("\n### 第 \(idx + 1) 轮 · \(msg.senderLabel) → \(msg.recipientLabel)（\(fmt.string(from: msg.createdAt)) · ID: `\(msg.id.uuidString)`）")
+            if msg.author == .user { lines.append("用户在工作站发起的请求。") }
+            if let original = msg.replyTo { lines.append("回复消息 \(original.uuidString)") }
+            if let record = msg.relayRecord {
+                lines.append("第 \(record.turn) 轮 · \(record.runtime)")
+                if let question = record.question { lines.append("下一步交接要求：\(question)") }
+            }
+            if let delivery = msg.delivery { lines.append("投递标记 \(delivery.state.rawValue) \(delivery.detail ?? "")") }
+            if let failure = msg.executionFailure { lines.append("上次执行失败 \(failure)") }
             lines.append(msg.body)
         }
         return lines.joined(separator: "\n")
@@ -275,13 +331,15 @@ struct MCPServer: Sendable {
             "updatedAtMs": Int64(thread.updatedAt.timeIntervalSince1970 * 1000),
         ]
         if let ws = thread.workspacePath { dict["workspacePath"] = ws }
+        if let parentID = thread.parentPacketID { dict["parentPacketId"] = parentID.uuidString }
+        if let state = thread.root.relay { dict["relay"] = state.phase.rawValue; dict["relayTurns"] = state.turnCount }
         if !thread.workflowSteps.isEmpty { dict["workflowProgress"] = "\(thread.completedStepCount)/\(thread.workflowSteps.count)" }
         return dict
     }
 
     private func requiredClient(_ value: Any?, field: String) throws -> Client {
         guard let str = value as? String, let client = Client(rawValue: str) else {
-            throw BridgeError("\(field) 须为 codex、antigravity、gemini 或 claude。")
+            throw BridgeError("\(field) 须为 codex、antigravity、gemini、claude 或 dsh。")
         }
         return client
     }
@@ -290,7 +348,7 @@ struct MCPServer: Sendable {
         guard let value, !(value is NSNull) else { return nil }
         guard let str = value as? String else { throw BridgeError("client 参数须为字符串。") }
         if str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
-        guard let client = Client(rawValue: str) else { throw BridgeError("client 须为 codex、antigravity、gemini 或 claude。") }
+        guard let client = Client(rawValue: str) else { throw BridgeError("client 须为 codex、antigravity、gemini、claude 或 dsh。") }
         return client
     }
 
