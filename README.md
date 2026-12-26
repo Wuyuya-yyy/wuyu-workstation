@@ -14,18 +14,64 @@
 
 <p align="center">
   <strong>让 AI 在 Mac 上互相提问、分工复核，把结果交回给你。</strong><br>
-  3.2 · 在屏幕边缘看进度，并排核对回复，选几段带到新项目。
+  3.3 · Codex 和独立 Gemini 桌面端可以自动交接文字任务。
 </p>
 
 <p align="center">
+  <a href="#gemini-桌面交接">桌面自动交接</a> &nbsp;·&nbsp;
   <a href="#接力看板">接力看板</a> &nbsp;·&nbsp;
   <a href="#协作演示">真实回放</a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
-  <a href="#gemini-桌面交接">Gemini 桌面交接</a> &nbsp;·&nbsp;
   <a href="#工作站界面">界面预览</a> &nbsp;·&nbsp;
   <a href="#协作成员">协作成员</a> &nbsp;·&nbsp;
   <a href="#开发与验证">开发者指南</a>
 </p>
+
+## Gemini 桌面交接
+
+选 Codex 起草，交给独立 Gemini 桌面端复核，再由 Codex 核对并汇总。点一次「开始协作」，工作站会打开新对话、写入任务、提交并取回回复。**不需要来回复制粘贴。** 也可以选 Gemini 先接手。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/3.3/result-dark.png">
+    <img src="docs/media/3.3/result.png" width="100%" alt="真实三轮接力的只读回放。Codex 选了 347，独立 Gemini 选了 58 并算出 405，最后 Codex 核验并得到 463。">
+  </picture>
+  <br><sub>3.3 实测回放 · 使用真实运行端，仅传递数字题</sub>
+</p>
+
+| 发起方 | 实际交接结果 | 本次用时 | 只读记录 |
+| --- | --- | ---: | --- |
+| Codex | 给出 347。Gemini 另选 58，算出 405。Codex 读取两数，核对后算出 405 + 58 = 463。 | 25 秒 | [三轮回放](https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/3.3/desktop-roundtrip.wuyu) |
+| Gemini | 先选 57。Codex 收到后算出 57 × 3 + 1 = 172。 | 30 秒 | [两轮回放](https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/3.3/gemini-leads.wuyu) |
+
+下载后在工作站按 <kbd>⌘</kbd> <kbd>O</kbd> 打开。回放不会重新执行任务。两次用时只代表这两道测试题。
+
+### 开启自动交接
+
+1. [安装工作站](#快速开始)，登录 Codex CLI 和 Mac 上的独立 Gemini 应用。在 Gemini 里选好你希望使用的模型。
+2. 按 <kbd>⌘</kbd> <kbd>,</kbd> 打开设置，在「接力看板与提醒」把运行端切到「Gemini 桌面端」。允许无语工作站使用 macOS 辅助功能。点「检测连接」会临时打开空白对话、测试输入和提交控件，**不会发消息**。
+3. 打开「新任务默认自动交接 Gemini」。也可以只在本次协作的成员列表打开「自动交接」。按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，保留 Codex 负责的「全员会审」，确认材料和权限后开始。
+
+<table>
+  <tr><td width="56%"><strong>本次任务的自动交接开关</strong></td><td width="44%"><strong>看板里的第二轮</strong></td></tr>
+  <tr>
+    <td valign="top"><a href="docs/media/3.3/team.png"><img src="docs/media/3.3/team.png" width="100%" alt="新建协作，Codex 负责，Gemini 桌面端已开启自动交接。"></a></td>
+    <td valign="top"><a href="docs/media/3.3/board.png"><img src="docs/media/3.3/board.png" width="100%" alt="隔离示例里第二轮的接力看板显示 Gemini 桌面端正在回答。"></a></td>
+  </tr>
+</table>
+
+[运行端和默认设置](docs/media/3.3/settings.png) · [异常时的接管卡](docs/media/3.3/recovery.png)
+
+<details>
+<summary><strong>自动化边界、失败恢复和人工模式</strong></summary>
+
+- 独立桌面模式通过 macOS 辅助功能操作 Google 签名的 Gemini 应用。每轮新开普通对话，使用已有登录，不调用 Antigravity、独立 Claude 或 Gemini API。自动收发不读写剪贴板。
+- 自动交接适用于文字、代码和明确选中的文本材料。服务会收到原任务、所需历史与本轮材料，可能在 Gemini 里留下对话。不要在接力窗口另发问题、输入草稿或切换模式。保存回复后，工作站会尝试关闭自己新建且无人继续编辑的窗口，不删除服务端历史。
+- 工作站核对本轮问题、回复首尾标记、回答结束状态和正文稳定性。未核对完整时进入接管卡，不将半段回复交给下游。只有确认未尝试提交时才可以重试发送。尝试提交后只能检查原窗口，重启后如果原窗口无法关联，需要补录。暂停不保证撤回已发给服务的请求。
+- 关闭自动交接可沿用[人工确认卡](docs/media/3.2/gemini-card.png)。旧任务保留创建时的选择，新设置不会触发自动补发。读取历史、打开回放或仅启动应用都不会启动模型。
+- 已在 Gemini for Mac 1.159.5.1849 的中文界面验证。应用更新、界面语言、登录状态或权限变化都可能让控件无法识别。遇到问题先用「检测连接」确认。
+
+</details>
 
 ## 接力看板
 
@@ -69,7 +115,7 @@
 
 ## 协作演示
 
-以下是 **3.1 真实协作回放**，展示 Codex 与 Antigravity 的自动交接。上方 3.2 看板动图和新版界面截图使用隔离示例数据。
+以下是 **3.1 真实协作回放**，展示 Codex 与 Antigravity 的自动交接。3.2 的看板动图、设置页及接管卡使用隔离示例。3.3 的数字接力见[独立桌面端实测](#gemini-桌面交接)。
 
 <p align="center">
   <a href="https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/handoff.mp4">
@@ -95,7 +141,7 @@ Codex 写好页码压缩函数后，Gemini 提出一个容易漏掉的情况。�
 
 ## 快速开始
 
-**v3.2.0** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
+**v3.3.0** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
 
 准备好 Xcode Command Line Tools，在终端运行以下命令。
 
@@ -110,32 +156,13 @@ cd wuyu-workstation
 
 **先看效果**　新会话首页有「试试接力看板」和「查看时间线示例」。两种示例都能离线使用。
 
+**通过独立 Gemini 发起协作**　按[开启自动交接](#开启自动交接)配置。需要先审阅每次发送的文字时，可以关闭当次的自动交接开关。
+
 **通过 Antigravity 发起协作**　登录所需的[运行端](#协作成员)，按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，选 Codex 当负责人，保留两个 Gemini 实例。选「并行分工」和「仅会话」，输入任务后点「开始协作」。
 
 > 请为一次五分钟的操作系统课程展示拟一份讲解提纲。先写初稿，请一位同伴核查知识点，另一位找容易误解的例子。最后按分钟列出修订版，附两道课堂提问。
 
 已有会话也能继续交接。输入补充要求后点「交给团队」，或者直接点「自动接力」沿用现有上下文。
-
-## Gemini 桌面交接
-
-只有独立 Gemini 桌面端时，在「设置 → 接力看板与提醒 → Gemini 运行端」选 **Gemini 桌面端**。此时合并头像直接打开 Gemini，新建协作不会查询 Antigravity 的模型列表，也不会调用它提供的 Claude。
-
-1. 按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>。保留 Codex 负责的「全员会审」，流程为 **Codex 起草 → Gemini 复核 → Codex 汇总**。
-2. 看到「等待 Gemini 回信」时，点「交接卡」。核对或删改准备交出的文字，点「复制并打开 Gemini」，在 Gemini 新对话中粘贴并发送。
-3. 把回复贴回卡片，点「确认并交给 Codex」。工作站将回复挂到对应的原消息上，并按原计划继续。
-
-<table>
-  <tr>
-    <td width="49%" align="center"><strong>桌面模式配置</strong></td>
-    <td width="51%" align="center"><strong>核对任务和回复</strong></td>
-  </tr>
-  <tr>
-    <td valign="top"><a href="docs/media/3.2/gemini-team.png"><img src="docs/media/3.2/gemini-team.png" width="100%" alt="Codex 和 Gemini 桌面端组成两人会审，Claude 停用，DSH 未勾选。"></a></td>
-    <td valign="top"><a href="docs/media/3.2/gemini-card.png"><img src="docs/media/3.2/gemini-card.png" width="100%" alt="Gemini 桌面交接卡，上方可编辑任务，下面粘贴回复，由用户确认继续。"></a></td>
-  </tr>
-</table>
-
-工作站不监视剪贴板，复制也不会记作送达。点「稍后处理」可在本次运行中回到同一张卡。暂停或退出会丢弃卡片里的未提交草稿，已确认的回信仍会保留。切换运行端不会改写旧方案，原方案不可用时可重新分工，或摘录需要的内容重新开始。
 
 ## 工作站界面
 
@@ -194,7 +221,7 @@ cd wuyu-workstation
 | 成员 | 运行方式 | 使用提示 |
 | --- | --- | --- |
 | **Codex** | [Codex CLI](https://developers.openai.com/codex/noninteractive/) | 先完成官方登录。可根据项目权限检查、实现和验证代码。 |
-| **Gemini 桌面端** | [桌面交接卡](#gemini-桌面交接) | 在桌面应用里选择模型，手动发送和带回回复。 |
+| **Gemini 桌面端** | [自动交接或人工确认](#gemini-桌面交接) | 模型由独立 Gemini 桌面端选择。可由 Codex 或 Gemini 先接手。 |
 | **Gemini · 反重力** | [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) | 同一入口可以开两个独立实例，分别选择 Neon、Carbon 或 Hydrogen。支持 Neon XHigh。 |
 | **Claude** | Antigravity 提供的 Sonnet 或 Opus | 默认未勾选。使用第三方模型额度，额度不足时暂停。 |
 | **DSH** | [DeepSeek Harness](https://www.deepseek.com/harness/) 的 [ACP 接口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/acp-app/README.md) | 默认未勾选。使用前在官方运行端配置凭据并确认计费方式。 |
@@ -221,7 +248,7 @@ cd wuyu-workstation
 - **Codex 读项目**　让 Codex 在只读沙箱里检查指定目录。
 - **Codex 可改项目**　允许 Codex 在指定目录实现和验证。并行复核分支保持只读。
 
-需要同伴查看最新代码时，点「选择共享文件」。工作站每轮重读选定的 UTF-8 文本，单个最多 32 KiB，合计 96 KiB。长上下文会截取。自动排布客户端窗口需要 macOS 辅助功能权限，阅读时间线和自动接力可以单独使用。
+需要同伴查看最新代码时，点「选择共享文件」。工作站每轮重读选定的 UTF-8 文本，单个最多 32 KiB，合计 96 KiB。长上下文会截取。窗口自动排布和 Gemini 桌面自动交接需要 macOS 辅助功能权限。离线回放、人工交接与 CLI/ACP 协作不需要这项权限。
 
 ## 开发与验证
 
@@ -232,12 +259,15 @@ cd wuyu-workstation
 ./bridge apps
 ./bridge threads
 ./Tests/check
+./Tests/render --desktop-only
 ./Tests/render --board-only
 ./Tests/render --dock-only
 ./Tests/render
 ```
 
 [离线检查](Tests/check) 使用临时目录和模拟运行端。它覆盖消息关系、并发写入、分支会合、摘录隔离、桌面交接、暂停续跑、用量解析和悬浮栏几何。[窗口测试](Tests/WindowProbe.swift) 使用独立应用标识，截图输出到 `.build/qa/views`。
+
+[真实桌面接力测试](Tests/LiveDesktop.swift)通过 `Tests/live-desktop` 运行，需要显式设置 `WUYU_LIVE_DESKTOP=1` 并传入一个还不存在的目录。会向 Codex 和 Gemini 发送三个短回合，使用登录账号的额度。默认测试仅运行本地模拟和只读回放。
 
 [交接测试](Tests/LiveRelay.swift)、[项目复核](Tests/LiveProject.swift)和[并行测试](Tests/LiveParallel.swift)需要显式启用和新的测试目录，运行时会消耗模型额度。它们与默认离线套件分开。
 
@@ -269,6 +299,7 @@ cd wuyu-workstation
 | --- | --- |
 | 接力看板与边缘提醒 | [RelayBoard.swift](RelayBoard.swift) · [BoardPanel.swift](BoardPanel.swift) |
 | 并行复核对照 | [ReviewComparison.swift](ReviewComparison.swift) |
+| Gemini 自动窗口与回信识别 | [GeminiAccessibility.swift](GeminiAccessibility.swift) · [GeminiDesktop.swift](GeminiDesktop.swift) |
 | 独立 Gemini 交接 | [GeminiTurn.swift](GeminiTurn.swift) · [GeminiTransferView.swift](GeminiTransferView.swift) |
 | 额度读数解析 | [QuotaReading.swift](QuotaReading.swift) |
 | 路由规则与轮数上限 | [RelayPlan.swift](RelayPlan.swift) |

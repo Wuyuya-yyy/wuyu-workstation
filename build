@@ -123,6 +123,8 @@ done
     "$root/QuotaView.swift" \
     "$root/QuotaReading.swift" \
     "$root/AgentTransport.swift" \
+    "$root/GeminiAccessibility.swift" \
+    "$root/GeminiDesktop.swift" \
     "$root/GeminiTurn.swift" \
     "$root/GeminiTransferView.swift" \
     "$root/TeamRelay.swift" \

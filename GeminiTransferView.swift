@@ -28,23 +28,58 @@ struct GeminiTransferView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("1   核对要交出的内容").font(.system(size: 13, weight: .semibold))
-                        Spacer()
-                        Button("恢复原稿") { turn.outgoing = turn.initialMessage }
-                            .buttonStyle(.plain).foregroundStyle(p.muted).disabled(turn.outgoing == turn.initialMessage)
+                    if let help = turn.help {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("自动交接需要处理", systemImage: "exclamationmark.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(help).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                            HStack {
+                                Button(turn.sendAttempt == nil ? "重试自动交接" : "只检查原窗口") {
+                                    do { try team.retryDesktop(turn); model.sheet = nil }
+                                    catch { self.error = true; feedback = error.localizedDescription }
+                                }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
+                                    .disabled(!active || !turn.canRetry)
+                                if turn.sendAttempt != nil {
+                                    Text("不会重复发送").font(.system(size: 11)).foregroundStyle(p.muted)
+                                }
+                            }
+                        }.foregroundStyle(p.warning).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                         .background(p.warningWash, in: RoundedRectangle(cornerRadius: 10))
                     }
-                    editor($turn.outgoing, title: "交给 Gemini 的文字", height: 186)
-                    HStack(spacing: 9) {
-                        Button { copy(open: true) } label: {
-                            Label("复制并打开 Gemini", systemImage: "arrow.up.forward.app")
-                        }.buttonStyle(WorkstationButtonStyle(.primary, compact: true))
-                        Button("仅复制") { copy(open: false) }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
+                    HStack {
+                        Text(turn.sendAttempt == nil ? "1   核对要交出的内容" : "1   本轮交接内容").font(.system(size: 13, weight: .semibold))
                         Spacer()
-                        Text("\(turn.outgoing.count) 字").monospacedDigit().foregroundStyle(p.quiet)
-                    }.disabled(!active || turn.outgoing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Text("请在 Gemini 新对话里粘贴并发送。上方编辑只影响复制的文字，不改动原会话。")
-                        .foregroundStyle(p.muted).font(.system(size: 11.5))
+                        if turn.sendAttempt == nil {
+                            Button("恢复原稿") { turn.outgoing = turn.initialMessage }
+                                .buttonStyle(.plain).foregroundStyle(p.muted).disabled(turn.outgoing == turn.initialMessage)
+                        }
+                    }
+                    if turn.sendAttempt == nil {
+                        editor($turn.outgoing, title: "交给 Gemini 的文字", height: turn.help == nil ? 186 : 106)
+                        HStack(spacing: 9) {
+                            Button { copy(open: true) } label: {
+                                Label("复制并打开 Gemini", systemImage: "arrow.up.forward.app")
+                            }.buttonStyle(WorkstationButtonStyle(.primary, compact: true))
+                            Button("仅复制") { copy(open: false) }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
+                            Spacer()
+                            Text("\(turn.outgoing.count) 字").monospacedDigit().foregroundStyle(p.quiet)
+                        }.disabled(!active || turn.outgoing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Text("请在 Gemini 新对话里粘贴并发送。上方编辑只影响复制的文字，不改动原会话。")
+                            .foregroundStyle(p.muted).font(.system(size: 11.5))
+                    } else {
+                        DisclosureGroup("查看任务全文 · \(turn.initialMessage.count) 字") {
+                            Text(turn.initialMessage).font(.system(size: 12.5)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+                        }
+                        .font(.system(size: 12, weight: .medium)).padding(11)
+                        .background(p.field, in: RoundedRectangle(cornerRadius: 9))
+                        HStack {
+                            Button("查看 Gemini") {
+                                if let url = Client.gemini.resolvedAppURL() { NSWorkspace.shared.open(url) }
+                            }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
+                            Text("若已收到答案，可在下方补录本轮回信。").font(.system(size: 11.5)).foregroundStyle(p.muted)
+                        }
+                    }
                     Divider()
                     HStack {
                         Text("2   带回 Gemini 的回复").font(.system(size: 13, weight: .semibold))
@@ -58,7 +93,7 @@ struct GeminiTransferView: View {
             }
             Divider()
             HStack(spacing: 10) {
-                Text(!active ? "交接已结束或暂停。" : feedback ?? "仅在你点击时复制，不自动发送。")
+                Text(!active ? "交接已结束或暂停。" : feedback ?? (turn.sendAttempt == nil ? "仅在你点击时复制，不自动发送。" : "核对回信后再继续。"))
                     .font(.system(size: 11)).foregroundStyle(error ? p.danger : p.muted).lineLimit(3)
                 Spacer(minLength: 1)
                 Button(active ? "稍后处理" : "关闭") { dismiss() }
@@ -72,7 +107,7 @@ struct GeminiTransferView: View {
         }
         .font(.system(size: 12)).foregroundStyle(p.ink).background(p.canvas).tint(p.accent)
         .frame(width: min(650, max(490, (NSScreen.main?.visibleFrame.width ?? 900) - 54)),
-               height: min(646, max(400, (NSScreen.main?.visibleFrame.height ?? 850) - 96)))
+               height: min(turn.sendAttempt == nil ? 646 : 576, max(400, (NSScreen.main?.visibleFrame.height ?? 850) - 96)))
         .onAppear { if turn.copiedText != nil { editingReply = true } }
     }
 

@@ -34,6 +34,7 @@ struct RelayLive: Equatable, Sendable {
 final class TeamRelay: ObservableObject {
     let store: BridgeStore
     let transport: any AgentTransport
+    private let gemini: any GeminiDesktopChannel
     @Published private(set) var live: [UUID: RelayLive] = [:]
     @Published private(set) var desktopTurns = [UUID: GeminiTurn]()
     private var replies = [UUID: CheckedContinuation<RelayDecision, Error>]()
@@ -42,9 +43,11 @@ final class TeamRelay: ObservableObject {
     var onRefresh: (() -> Void)?
     var onFinish: ((UUID, String, Bool) -> Void)?
 
-    init(store: BridgeStore, transport: any AgentTransport = NativeAgentTransport()) {
+    init(store: BridgeStore, transport: any AgentTransport = NativeAgentTransport(),
+         gemini: any GeminiDesktopChannel = NativeGeminiDesktop.shared) {
         self.store = store
         self.transport = transport
+        self.gemini = gemini
     }
 
     func recoverInterrupted(_ threads: [ConversationThread]) {
@@ -98,12 +101,83 @@ final class TeamRelay: ObservableObject {
     private func waitForDesktop(_ turn: GeminiTurn) async throws -> RelayDecision {
         try Task.checkCancellation()
         let id = turn.threadID
-        live[id]?.text = "请打开 Gemini 交接卡，确认发送和回信"
+        live[id]?.text = turn.help ?? "请打开 Gemini 交接卡，确认发送和回信"
         defer { desktopTurns[id] = nil; replies[id] = nil }
         return try await withCheckedThrowingContinuation { continuation in
             replies[id] = continuation
             desktopTurns[id] = turn
         }
+    }
+
+    /// Only the app's native round is automated. A desktop response is always
+    /// data: Gemini cannot select a model, approve a tool or widen the plan.
+    private func desktopReply(_ turn: GeminiTurn, state: RelayCheckpoint) async throws -> (RelayDecision, String) {
+        let manual = "Gemini 桌面端 · 人工确认"
+        guard state.plan.autoDesktop else { return (try await waitForDesktop(turn), manual) }
+        let id = turn.threadID
+        while true {
+            try Task.checkCancellation()
+            let request = DesktopRequest(id: turn.sendAttempt ?? UUID(), text: turn.initialMessage,
+                                         timeout: Double(state.plan.minutesPerTurn * 60),
+                                         resuming: turn.sendAttempt != nil)
+            do {
+                let reply = try await receiveDesktop(request, turn: turn, state: state)
+                return (reply, state.plan.runtime(for: .gemini))
+            } catch let reason as DesktopIssue {
+                try Task.checkCancellation()
+                let message = reason.localizedDescription
+                try store.recordGeminiStep(threadID: id, state: state, attempt: nil, help: message)
+                turn.help = message
+                onRefresh?()
+                do { return (try await waitForDesktop(turn), manual) }
+                catch is DesktopRetry {
+                    turn.help = nil
+                    onRefresh?()
+                }
+            }
+        }
+    }
+
+    private func receiveDesktop(_ request: DesktopRequest, turn: GeminiTurn,
+                                state: RelayCheckpoint) async throws -> RelayDecision {
+        let id = turn.threadID
+        let raw = try await gemini.exchange(request, beforeSubmit: { [weak self] in
+            try Task.checkCancellation()
+            guard let self, let activity = self.live[id], activity.runID == state.id,
+                  activity.turn == turn.number, !activity.stopping, !request.resuming else {
+                throw CancellationError()
+            }
+            // Persist before the irreversible UI action. No uncertain result
+            // is retried automatically, even across a crash or explicit resume.
+            try self.store.recordGeminiStep(threadID: id, state: state, attempt: request.id)
+            turn.sendAttempt = request.id
+            self.onRefresh?()
+        }, progress: { [weak self] step in
+            guard let self, let activity = self.live[id], activity.runID == state.id,
+                  activity.turn == turn.number, !activity.stopping else { return }
+            self.live[id]?.text = step.rawValue
+        })
+        try Task.checkCancellation()
+        guard turn.sendAttempt == request.id, let text = request.receipt(from: raw),
+              text != turn.initialMessage else { throw DesktopIssue.incomplete }
+        guard RelayDecision.providerNotice(text) == nil else { throw DesktopIssue.provider }
+        return GeminiTurn.returning(text, state: state)
+    }
+
+    private struct DesktopRetry: Error {}
+
+    func retryDesktop(_ turn: GeminiTurn) throws {
+        let id = turn.threadID
+        guard desktopTurns[id]?.id == turn.id, let pending = replies[id], let live = live[id],
+              !live.stopping, turn.canRetry, let state = try store.readThread(id).root.relay,
+              state.waitingForDesktop, state.plan.autoDesktop, state.id == turn.runID,
+              state.lastPacketID == turn.packetID, state.desktopAttempt == turn.sendAttempt else {
+            throw BridgeError("这张交接卡已经变化，请重新检查。")
+        }
+        try store.recordGeminiStep(threadID: id, state: state, attempt: nil, retry: true)
+        replies[id] = nil
+        desktopTurns[id] = nil
+        pending.resume(throwing: DesktopRetry())
     }
 
     func submit(_ turn: GeminiTurn) throws {
@@ -193,10 +267,11 @@ final class TeamRelay: ObservableObject {
                 let reply: RelayDecision
                 let runtime: String
                 var summary: RunSummary?
-                if state.waitingForDesktop {
+                var attempt: UUID?
+                if state.isDesktopTurn {
                     let exchange = GeminiTurn(thread: thread, state: state, material: material)
-                    reply = try await waitForDesktop(exchange)
-                    runtime = state.plan.runtime(for: current)
+                    (reply, runtime) = try await desktopReply(exchange, state: state)
+                    attempt = exchange.sendAttempt
                 } else {
                     let prompt = try RelayRules.prompt(thread: thread, state: state, supplemental: material)
                     let work = AgentWork(client: current, plan: state.plan, prompt: prompt,
@@ -221,6 +296,7 @@ final class TeamRelay: ObservableObject {
                                     markDone: commit.state.phase == .completed, runSummary: summary, relayCommit: commit)
                 expectedTurns += 1
                 onRefresh?()
+                if let attempt { await gemini.release(attempt) }
                 if !commit.state.isActive {
                     let final = commit.state
                     report = (final.note ?? "已完成 \(final.turnCount) 轮接力，最后一轮由 \(current.label) 回复。", final.phase != .completed)

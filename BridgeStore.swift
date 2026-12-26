@@ -822,6 +822,9 @@ struct BridgeStore: Sendable {
                       old.plan == plan, old.lastPacketID == expectedLatest, old.next != nil,
                       old.turnCount < plan.maxTurns else { throw BridgeError("无法在原进度续跑，请重新发起自动协作。") }
                 old.phase = .running
+                if old.plan.autoDesktop, old.next == .gemini {
+                    old.desktopHelp = nil
+                }
                 old.updatedAt = Date()
                 old.note = nil
                 state = old
@@ -840,6 +843,37 @@ struct BridgeStore: Sendable {
             root.status = .inProgress
             try writePacket(root, overwrite: true)
             return state
+        }
+    }
+
+    /// A separate checkpoint prevents a second press even if macOS reports
+    /// a timeout after the target has accepted the first event.
+    func recordGeminiStep(threadID: UUID, state: RelayCheckpoint, attempt: UUID?, help: String? = nil, retry: Bool = false) throws {
+        try withMailboxWriteLock {
+            var root = try readRecord(threadID)
+            guard var saved = root.relay, saved.isDesktopTurn, saved.plan.autoDesktop,
+                  saved.id == state.id, saved.lastPacketID == state.lastPacketID,
+                  saved.turnCount == state.turnCount, saved.plan == state.plan,
+                  try readThread(threadID).latest.id == state.lastPacketID else {
+                throw BridgeError("工作站的会话或运行状态已变化，已停止本轮自动交接。")
+            }
+            if let attempt {
+                guard saved.desktopAttempt == nil && saved.desktopHelp == nil else {
+                    throw BridgeError("此轮已经尝试过发送，不能重复提交。")
+                }
+                saved.desktopAttempt = attempt
+            } else if retry {
+                guard saved.desktopAttempt == state.desktopAttempt, saved.desktopHelp != nil else {
+                    throw BridgeError("这张交接卡的状态已经变化。")
+                }
+                // Clearing help can resume observation, never clear a send marker.
+                saved.desktopHelp = nil
+            } else if let help {
+                saved.desktopHelp = String(help.prefix(380))
+            } else { throw BridgeError("缺少交接状态。") }
+            saved.updatedAt = Date()
+            root.relay = saved
+            try writePacket(root, overwrite: true)
         }
     }
 

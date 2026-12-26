@@ -56,6 +56,7 @@ struct RelaySetup: View {
                 }
             }
         }
+        if initial.usesDesktop && GoogleRoute.autoEnabled() { initial.automaticGemini = true }
         for agent in Client.allCases where agent != .codex {
             if let saved = UserDefaults.standard.string(forKey: "workstation.model.\(agent.rawValue)"),
                RelayPlan.belongs(saved, to: agent) { initial.models[agent.rawValue] = saved }
@@ -134,7 +135,7 @@ struct RelaySetup: View {
                 }
                 HStack(spacing: 9) {
                     Text(plan.usesDesktop && plan.participants.contains(.gemini)
-                         ? "Gemini 由你确认发送和回信。其他成员使用所选运行端的额度。"
+                         ? (plan.autoDesktop ? "开始后将自动向新 Gemini 对话发送任务和所选材料，并读取回复。" : "Gemini 由你确认发送和回信。其他成员使用所选运行端的额度。")
                          : "使用所选官方运行端的现有登录与额度。可随时暂停。")
                         .font(.system(size: 11)).foregroundStyle(colors.muted).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
@@ -301,7 +302,13 @@ struct RelaySetup: View {
                 note("DSH 使用 DeepSeek Harness 自己的模型凭据，可能按量计费。请先在 DSH 配置可用凭据。")
             }
             if plan.usesDesktop {
-                note("请在 Gemini 桌面端选择模型，贴回回复后团队继续。可在设置中切换回反重力。")
+                if plan.autoDesktop && plan.participants.contains(.gemini) {
+                    note("每轮使用独立的 Gemini 对话，沿用桌面端所选模型。请勿在接力窗口输入其他内容。若无法确认结果，将转入交接卡。")
+                    if !AXIsProcessTrusted() {
+                        Text("尚未获得辅助功能权限。请在系统设置中允许无语工作站，否则会转为人工交接。")
+                            .font(.system(size: 11.5)).foregroundStyle(colors.warning)
+                    }
+                } else { note("独立 Gemini 使用现有桌面登录。你也可以在设置中恢复 Antigravity。") }
             } else { note("Gemini 与 Claude 通过 Antigravity 运行。每轮会核对模型和推理档位，不自动降档。") }
         }
     }
@@ -325,7 +332,7 @@ struct RelaySetup: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(included ? colors.ink : colors.muted)
-                if desktop { note("使用现有桌面登录") }
+                if desktop { note(plan.autoDesktop ? "新对话 · 自动收发" : "人工确认") }
                 else if google && included && plan.mode != .workflow {
                     Button(two ? "移除第二实例" : "＋ 添加第二实例") {
                         if two { plan.participants.removeAll { $0 == .gemini } }
@@ -338,8 +345,10 @@ struct RelaySetup: View {
             }
             Spacer(minLength: 2)
             if desktop {
-                Label("核对后发送 · 粘贴回信", systemImage: "person.crop.circle.badge.checkmark")
-                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(colors.returnLine)
+                Toggle("自动交接", isOn: Binding(get: { plan.autoDesktop }, set: { plan.automaticGemini = $0 ? true : nil }))
+                    .toggleStyle(.switch).controlSize(.small).disabled(!included)
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(colors.returnLine)
+                    .help("本次协作使用 macOS 辅助功能自动发送任务并带回回复。关闭后改为人工确认。")
             } else if unavailable {
                 Text("反重力已停用").font(.system(size: 11.5)).foregroundStyle(colors.quiet)
             } else if agent == .codex {
@@ -473,8 +482,8 @@ struct RelayStatusView: View {
                 HStack(spacing: 9) {
                     AgentAvatar(client: .gemini, diameter: 30)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("等待 Gemini 桌面回信").font(.system(size: 12.5, weight: .semibold))
-                        Text("核对任务，带回回复后继续。").font(.system(size: 11.5)).foregroundStyle(colors.muted)
+                        Text(turn.help == nil ? "等待 Gemini 桌面回信" : "Gemini 需要接管").font(.system(size: 12.5, weight: .semibold))
+                        Text(turn.help ?? "核对任务，带回回复后继续。").font(.system(size: 11.5)).foregroundStyle(colors.muted)
                             .lineLimit(2)
                     }
                     Spacer(minLength: 1)

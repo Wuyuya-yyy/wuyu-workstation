@@ -162,6 +162,7 @@ struct RelayChecks {
         try await parallelCases(store, make)
         try boardCases()
         try await desktopCases(store, make)
+        try await desktopAutomationChecks()
         try await transportCases()
         let selection = dir.appendingPathComponent("test.txt").resolvingSymlinksInPath()
         try "first".write(to: selection, atomically: true, encoding: .utf8)

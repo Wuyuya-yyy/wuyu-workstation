@@ -1,0 +1,88 @@
+{
+  "format": "wuyu.read-only.v1",
+  "initialID": "3C7278F6-71FE-46A3-A75C-AB9169EB4B54",
+  "packets": [
+    {
+      "author": "user",
+      "body": "只做两轮文字接力，不调工具。第一轮 Gemini 自选一个 30 到 80 之间的整数，正文只写 X=数字。第二轮 Codex 把 Gemini 实际选择的 X 乘三再加一，正文只写 Y=数字，完成任务。",
+      "createdAt": 1798284444026.002,
+      "from": "codex",
+      "id": "3C7278F6-71FE-46A3-A75C-AB9169EB4B54",
+      "relay": {
+        "id": "D8891EB2-7AC7-4761-8FCE-ABB124E3F719",
+        "lastPacketID": "E3B40D5C-B742-423C-B22B-EA096EB69AEB",
+        "participantsUsed": [
+          "gemini",
+          "codex"
+        ],
+        "phase": "completed",
+        "plan": {
+          "access": "conversation",
+          "automaticGemini": true,
+          "desktopGemini": true,
+          "includeFiles": false,
+          "maxTurns": 2,
+          "minutesPerTurn": 1,
+          "mode": "adaptive",
+          "models": {},
+          "participants": [
+            "gemini",
+            "codex"
+          ],
+          "unifiedGoogle": true
+        },
+        "turnCount": 2,
+        "updatedAt": 1798284474101.403
+      },
+      "status": "done",
+      "subject": "Gemini 发起 · 交接验证",
+      "templateId": "team",
+      "threadId": "3C7278F6-71FE-46A3-A75C-AB9169EB4B54",
+      "to": "gemini"
+    },
+    {
+      "body": "X=57",
+      "createdAt": 1798284467423.8237,
+      "delivery": {
+        "date": 1798284469411.8271,
+        "detail": "运行端已响应",
+        "state": "delivered"
+      },
+      "from": "gemini",
+      "id": "AB0B2EFE-EFA4-4BF7-B8FD-3A38F7D82A68",
+      "relayRecord": {
+        "action": "handoff",
+        "actorName": "Gemini",
+        "nextName": "Codex",
+        "question": "请核对 Gemini 桌面端的回信，结合原始任务给出最终结果，说明尚未验证的部分。",
+        "runID": "D8891EB2-7AC7-4761-8FCE-ABB124E3F719",
+        "runtime": "Gemini 桌面端 · 自动交接",
+        "seconds": 23.387105107307434,
+        "target": "codex",
+        "turn": 1
+      },
+      "replyTo": "3C7278F6-71FE-46A3-A75C-AB9169EB4B54",
+      "subject": "Gemini 发起 · 交接验证",
+      "threadId": "3C7278F6-71FE-46A3-A75C-AB9169EB4B54",
+      "to": "codex"
+    },
+    {
+      "body": "Y=172",
+      "createdAt": 1798284474102.8362,
+      "from": "codex",
+      "id": "E3B40D5C-B742-423C-B22B-EA096EB69AEB",
+      "relayRecord": {
+        "action": "finish",
+        "actorName": "Codex",
+        "runID": "D8891EB2-7AC7-4761-8FCE-ABB124E3F719",
+        "runtime": "Codex CLI",
+        "seconds": 6.602805972099304,
+        "turn": 2
+      },
+      "replyTo": "AB0B2EFE-EFA4-4BF7-B8FD-3A38F7D82A68",
+      "subject": "Gemini 发起 · 交接验证",
+      "threadId": "3C7278F6-71FE-46A3-A75C-AB9169EB4B54",
+      "to": "gemini"
+    }
+  ]
+}

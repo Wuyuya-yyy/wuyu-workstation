@@ -35,6 +35,7 @@ struct WindowProbe {
             try walkthrough(URL(fileURLWithPath: CommandLine.arguments[index + 1]), movie: URL(fileURLWithPath: CommandLine.arguments[index + 2]))
             return
         }
+        if CommandLine.arguments.contains("--desktop-only") { try desktopProbe(); return }
         let store = BridgeStore(directory: scratch)
         try store.prepareDirectory()
         for packet in SessionExample.packets {

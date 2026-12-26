@@ -186,12 +186,12 @@ private final class AgentJob {
         defer { shutdown(exitSignal) }
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         if checkingQuota && codex {
-            try request(10, "initialize", ["clientInfo": ["name": "wuyu_workstation", "title": "无语工作站", "version": "3.2.0"]])
+            try request(10, "initialize", ["clientInfo": ["name": "wuyu_workstation", "title": "无语工作站", "version": "3.3.0"]])
         } else if listing || checkingQuota { send(Data(), closing: true) }
         else if codex { send(Data(work.prompt.utf8), closing: true) }
         else {
             try request(1, "initialize", ["protocolVersion": 1, "clientCapabilities": ["tokenUsage": [String: Any]()],
-                                          "clientInfo": ["name": "wuyu-workstation", "title": "无语工作站", "version": "3.2.0"]])
+                                          "clientInfo": ["name": "wuyu-workstation", "title": "无语工作站", "version": "3.3.0"]])
         }
 
         let events = Int16(POLLIN | POLLHUP | POLLERR)

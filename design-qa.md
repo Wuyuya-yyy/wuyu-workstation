@@ -1,4 +1,44 @@
-# 无语工作站 3.2.0 界面与协作验收
+# 无语工作站 3.3.0 · 独立 Gemini 桌面自动交接
+
+## 真实运行端
+
+两组测试都通过工作站的 TeamRelay 和隔离黑板运行。Codex 使用官方 CLI，Gemini 使用 Google 签名的原生 Mac 应用（1.159.5.1849，中文界面）。测试使用已登录账号，只传递短数字题，不附加项目或历史。测试时没有运行 Antigravity 或连接 Gemini API。
+
+| 方向 | 逐条核对 | 本次用时 |
+| --- | --- | --- |
+| [Codex → Gemini → Codex](docs/media/3.3/desktop-roundtrip.wuyu) | 第一轮给出 347。第二轮读到 347，自选 58，返回 405。最后一轮使用回信中的 405 和 58，得到 463。每条回信都指向对应上游消息。 | 25 秒 |
+| [Gemini → Codex](docs/media/3.3/gemini-leads.wuyu) | Gemini 自选 57，Codex 读到 57 后计算 57 × 3 + 1，得到 172。 | 30 秒 |
+
+另外用一道加法验证直接收发。格式用例首次未能确认回复，原因是 Gemini 把含代码的 Markdown 放在可操作控件的辅助功能描述中，普通值只含占位符。修正后重新读取同一条回答，核对了标题、加粗的 45 和 Python 代码。没有点击与代码相关的复制或下载按钮。
+
+两份回放只包含测试任务和实际回信，已替换内部标识并移除用量摘要。用工作站只读打开，不会启动任何协作。真实接力结果不代表所有界面语言、账户、模型和后续 Gemini 版本都已验证。
+
+## 发布检查
+
+- 通过 8,073 项离线检查。其中 88 项覆盖存储与时间线，58 项覆盖 CLI/MCP，264 项覆盖自动交接、暂停续跑及协议，7,663 项覆盖悬浮栏和看板位置。安装版图形程序与独立 CLI 也分别通过了 58 项协议测试。
+- [自动交接回归](Tests/DesktopChecks.swift) 覆盖错误窗口、截断、流式变化、格式化代码、超长正文、重复提交、取消、重启、人工接管及旧方案兼容。提交前记录本轮编号，可能已发出的请求只能检查原窗口。重启不会自行发起模型调用。
+- [原生界面测试](Tests/DesktopProbe.swift) 检查默认开关、当次选择、接力看板、接管卡和两份实测回放。配置、处理中和异常卡片用隔离数据渲染。[实际三轮回信](docs/media/3.3/result.png)来自保存的真实验收记录。
+- 安装版签名和独立窗口连接检查已通过。系统桌面捕获偶发 ScreenCaptureKit -3811，截图由应用使用 AppKit 原生渲染。自动交接直接读写指定控件，不需要截屏。
+- 在系统「辅助功能」允许无语工作站后，可以使用设置里的「检测连接」。检测不发送消息。需要验证真实端到端收发时再单独启用 [真实测试](Tests/LiveDesktop.swift)，会产生三轮模型用量并可能留下 Gemini 历史记录。
+
+## 本地复验
+
+```sh
+./Tests/check
+./Tests/render --desktop-only
+```
+
+构建后，以下命令用安装版应用执行同一个不提交消息的检测。
+
+```sh
+open -gjWn --stdout "$PWD/.build/desktop-check.txt" --stderr "$PWD/.build/desktop-check.err" \
+  "$HOME/Applications/无语工作站.app" --args desktop-check
+cat .build/desktop-check.txt .build/desktop-check.err
+```
+
+---
+
+## 历史验收 · 3.2.0
 
 本轮在 Apple Silicon Mac 上使用 Swift 6 构建。新功能使用临时黑板和隔离的原生窗口验证。以下截图使用示例任务，3.1 的真实模型回放单独标注。
 

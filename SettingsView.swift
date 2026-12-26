@@ -757,12 +757,33 @@ struct CapsuleControls: View {
 struct BoardSettings: View {
     @Environment(\.workstationPalette) private var palette
     @AppStorage(GoogleRoute.key) private var route = GoogleRoute.antigravity
+    @AppStorage(GoogleRoute.autoKey) private var automatic = false
+    @State private var checking = false
+    @State private var connectionNote: String?
+    @State private var checkFailed = false
     @AppStorage(BoardPreferences.hover) private var boardTrigger = BoardPreferences.Trigger.dwell.rawValue
     @AppStorage(BoardPreferences.alerts) private var boardAlerts = true
     @AppStorage(BoardPreferences.titles) private var showNoticeTitles = false
     @AppStorage(BoardPreferences.sound) private var boardSound = true
 
     private var divider: some View { Rectangle().fill(palette.line).frame(height: 1) }
+
+    private func checkDesktop() {
+        guard !checking else { return }
+        checking = true
+        connectionNote = nil
+        Task { @MainActor in
+            defer { checking = false }
+            do {
+                try await NativeGeminiDesktop.shared.checkComposer()
+                connectionNote = "已核对 Gemini 的空白对话、输入框和发送按钮。未发送消息。"
+                checkFailed = false
+            } catch {
+                checkFailed = true
+                connectionNote = error.localizedDescription
+            }
+        }
+    }
 
     private func row<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
         HStack {
@@ -781,10 +802,34 @@ struct BoardSettings: View {
                         if let target = GoogleRoute.allCases.first(where: { $0.label == title }) { route = target }
                     }), levels: GoogleRoute.allCases.map(\.label), title: "Gemini 运行端").frame(width: 295)
                 }
-                Text(route == .desktop ? "使用独立 Gemini。确认回信后继续协作，暂不调用反重力和其 Claude 实例。"
-                                       : "使用反重力的 ACP 运行端，可选两个 Gemini 实例和 Claude。切换不改写既有任务。")
-                    .font(.system(size: 11)).foregroundStyle(palette.muted)
+                if route == .desktop {
+                    row("新任务默认自动交接 Gemini") {
+                        Button(checking ? "检测中…" : "检测连接") { checkDesktop() }
+                            .buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
+                            .disabled(checking).help("新开一个空白窗口验证输入与发送控件，不提交消息。")
+                        Toggle("自动交接 Gemini", isOn: $automatic).labelsHidden().toggleStyle(.switch)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(automatic ? "开始协作后，通过辅助功能在 Gemini 新对话中收发文字。仅处理本轮对话，不占用剪贴板。"
+                                       : "使用独立 Gemini，在交接卡里核对任务和回复。")
+                        if let connectionNote {
+                            Text(connectionNote).foregroundStyle(checkFailed ? palette.warning : palette.returnLine)
+                        }
+                        if !AXIsProcessTrusted() {
+                            Button("前往系统设置允许「无语工作站」使用辅助功能") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }.buttonStyle(.plain).foregroundStyle(palette.replyHighlight)
+                        }
+                    }
+                    .font(.system(size: 11.5)).foregroundStyle(palette.muted)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 11)
+                } else {
+                    Text("使用反重力的 ACP 运行端，可选两个 Gemini 实例和 Claude。切换不改写既有任务。")
+                        .font(.system(size: 11)).foregroundStyle(palette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 11)
+                }
                 divider.padding(.horizontal, 14)
                 row("在头像上打开看板") {
                     WorkstationSegments(selection: $boardTrigger, levels: BoardPreferences.Trigger.allCases.map(\.rawValue),

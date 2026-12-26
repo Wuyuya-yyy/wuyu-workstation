@@ -151,7 +151,10 @@ struct SessionTimeline: Sendable {
                 return [checkpoint.phase.title, checkpoint.note].compactMap { $0 }.joined(separator: " · ")
             }
             if let failure = packet.executionFailure { return "执行失败 · \(failure)" }
-            if checkpoint?.waitingForDesktop == true { return "等待 Gemini 桌面回信" }
+            if let checkpoint, checkpoint.isDesktopTurn {
+                if checkpoint.waitingForDesktop && checkpoint.desktopHelp == nil { return "等待 Gemini 桌面回信" }
+                return checkpoint.displayPhase
+            }
             if inProgress { return "进行中" }
             if packet.delivery?.state == .delivered {
                 return kind == .outgoing && threadStatus.isActive ? "已送达，等待回复" : "已送达"

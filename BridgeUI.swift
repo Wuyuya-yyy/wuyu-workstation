@@ -238,9 +238,10 @@ final class WorkstationModel: ObservableObject {
     private var hasBaseline = false
     private var bannerClearTask: Task<Void, Never>?
 
-    init(store: BridgeStore, transport: any AgentTransport = NativeAgentTransport()) {
+    init(store: BridgeStore, transport: any AgentTransport = NativeAgentTransport(),
+         gemini: any GeminiDesktopChannel = NativeGeminiDesktop.shared) {
         self.store = store
-        team = TeamRelay(store: store, transport: transport)
+        team = TeamRelay(store: store, transport: transport, gemini: gemini)
         team.onRefresh = { [weak self] in self?.refresh() }
         team.onFinish = { [weak self] id, info, failed in
             guard let self else { return }

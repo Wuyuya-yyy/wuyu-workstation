@@ -38,17 +38,20 @@ struct RelayPlan: Codable, Sendable, Equatable {
     var unifiedGoogle: Bool? = true
     // Optional so that existing ACP checkpoints retain their original transport.
     var desktopGemini: Bool? = nil
+    // Separate opt-in: a pre-3.3 checkpoint must not start sending after an upgrade.
+    var automaticGemini: Bool? = nil
+    var autoDesktop: Bool { usesDesktop && automaticGemini == true }
     var usesDesktop: Bool { desktopGemini == true }
     var requiresAntigravity: Bool {
         participants.contains(.antigravity) || participants.contains(.claude) ||
             (participants.contains(.gemini) && !usesDesktop)
     }
 
-    static func desktop(lead: Client = .codex) -> Self {
+    static func desktop(lead: Client = .codex, automatic: Bool = false) -> Self {
         let first: Client = lead.group == .antigravity ? .gemini : lead
         let members: [Client] = [first] + [Client.codex, .gemini].filter { $0 != first }
         return RelayPlan(mode: first == .codex ? .roundtable : .adaptive, participants: members,
-                         desktopGemini: true)
+                         desktopGemini: true, automaticGemini: automatic ? true : nil)
     }
 
     func name(_ client: Client) -> String {
@@ -109,7 +112,7 @@ struct RelayPlan: Codable, Sendable, Equatable {
     }
 
     func runtime(for client: Client) -> String {
-        if usesDesktop && client == .gemini { return "Gemini 桌面端 · 人工确认" }
+        if usesDesktop && client == .gemini { return autoDesktop ? "Gemini 桌面端 · 自动交接" : "Gemini 桌面端 · 人工确认" }
         return switch client {
         case .codex: "Codex CLI"
         case .dsh: "\(Self.displayModel(model(for: client))) · DSH ACP"
@@ -130,6 +133,7 @@ struct RelayPlan: Codable, Sendable, Equatable {
         guard ![.roundtable, .parallel].contains(mode) || maxTurns >= participants.count + 1 else {
             throw BridgeError("全员会审需要每位成员发言，再由负责人汇总。请增加轮数。")
         }
+        guard automaticGemini != true || usesDesktop else { throw BridgeError("自动桌面交接需要选用 Gemini 桌面端。") }
         guard !usesDesktop || !requiresAntigravity else {
             throw BridgeError("桌面模式不启动 Antigravity 或其 Claude 实例。请重新选择协作成员。")
         }
@@ -189,6 +193,10 @@ struct RelayCheckpoint: Codable, Sendable {
     var updatedAt: Date
     var outstanding: [RelayBranch]?
     var received: [UUID]?
+    // A write-ahead marker is persisted just before pressing Send. Its only
+    // purpose is to prevent duplicate delivery, including after an app crash.
+    var desktopAttempt: UUID?
+    var desktopHelp: String?
 
     init(plan: RelayPlan, latest: Packet) {
         self.id = UUID()
@@ -202,10 +210,15 @@ struct RelayCheckpoint: Codable, Sendable {
     }
 
     var isActive: Bool { phase == .running }
-    var waitingForDesktop: Bool {
+    var isDesktopTurn: Bool {
         isActive && plan.usesDesktop && next == .gemini && outstanding == nil
     }
-    var displayPhase: String { waitingForDesktop ? "等待 Gemini 回信" : phase.title }
+    var waitingForDesktop: Bool { isDesktopTurn && (!plan.autoDesktop || desktopHelp != nil) }
+    var displayPhase: String {
+        if waitingForDesktop { return desktopHelp == nil ? "等待 Gemini 回信" : "Gemini 待接管" }
+        if isDesktopTurn { return desktopAttempt == nil ? "连接 Gemini 桌面端" : "Gemini 自动交接中" }
+        return phase.title
+    }
 }
 
 struct RelayRecord: Codable, Sendable {
@@ -308,6 +321,8 @@ enum RelayRules {
               state.turnCount < state.plan.maxTurns else { throw BridgeError("协作已暂停或已经达到轮次上限。") }
         var next = state
         next.turnCount += 1
+        next.desktopAttempt = nil
+        next.desktopHelp = nil
         next.updatedAt = Date()
         next.question = nil
         next.returnTo = nil

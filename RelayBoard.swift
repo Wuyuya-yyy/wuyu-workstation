@@ -117,7 +117,8 @@ struct BoardItem: Identifiable, Sendable {
     func name(_ client: Client) -> String { checkpoint?.plan.name(client) ?? client.label }
 
     var status: String {
-        if waitingForGemini { return "待 Gemini 回信" }
+        if waitingForGemini { return checkpoint?.desktopHelp != nil ? "Gemini 需接管" : "待 Gemini 回信" }
+        if checkpoint?.isDesktopTurn == true { return "Gemini 自动交接中" }
         if phase == .working {
             if gathering { return "复核已回 \(returned)/\(branches.count)" }
             if checkpoint?.received != nil { return "\(name(lead)) 汇总中" }
@@ -129,7 +130,10 @@ struct BoardItem: Identifiable, Sendable {
     }
 
     var activity: String {
-        if waitingForGemini { return "打开交接卡核对任务，粘贴 Gemini 的回信后继续。" }
+        if waitingForGemini {
+            return checkpoint?.desktopHelp ?? branches.compactMap { $0.thread?.root.relay?.desktopHelp }.first ??
+                "打开交接卡核对任务，粘贴 Gemini 的回信后继续。"
+        }
         if phase.needsAttention {
             return checkpoint?.note ?? thread.latest.executionFailure ?? thread.latest.delivery?.detail ?? status
         }

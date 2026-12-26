@@ -4,6 +4,10 @@ import Combine
 enum GoogleRoute: String, CaseIterable, Sendable {
     case desktop, antigravity
     static let key = "workstation.google.route"
+    static let autoKey = "workstation.gemini.automatic"
+    static func autoEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: autoKey)
+    }
     var label: String { self == .desktop ? "Gemini 桌面端" : "Antigravity" }
     var client: Client { self == .desktop ? .gemini : .antigravity }
     static func saved(_ defaults: UserDefaults = .standard) -> Self {
@@ -43,7 +47,7 @@ extension WorkflowTemplate {
     }
 }
 
-/// A single user-mediated exchange with the independent Gemini desktop client.
+/// A single automatic or user-mediated exchange with the independent Gemini desktop client.
 /// No clipboard access occurs here. Unsaved text is kept only for this turn.
 @MainActor
 final class GeminiTurn: ObservableObject, Identifiable {
@@ -56,6 +60,8 @@ final class GeminiTurn: ObservableObject, Identifiable {
     let nextLabel: String
     let access: RelayPlan.Access
     let initialMessage: String
+    @Published var help: String?
+    @Published var sendAttempt: UUID?
     @Published var outgoing: String
     @Published var response = ""
     @Published private(set) var copiedText: String?
@@ -67,6 +73,8 @@ final class GeminiTurn: ObservableObject, Identifiable {
         number = state.turnCount + 1
         title = thread.subject
         access = state.plan.access
+        help = state.desktopHelp
+        sendAttempt = state.desktopAttempt
         let parts = Self.prepare(thread: thread, state: state, material: material)
         initialMessage = parts
         outgoing = parts
@@ -110,15 +118,27 @@ final class GeminiTurn: ObservableObject, Identifiable {
     }
 
     func didCopy() { copiedText = outgoing }
+    var canRetry: Bool {
+        help != nil && response.isEmpty && copiedText == nil && outgoing == initialMessage
+    }
 
-    private static func returning(_ text: String, state: RelayCheckpoint) -> RelayDecision {
+    static func returning(_ text: String, state: RelayCheckpoint) -> RelayDecision {
         let destination = state.returnTo ?? state.plan.participants.first { $0 != .gemini }
         let task = "请核对 Gemini 桌面端的回信，结合原始任务给出最终结果，说明尚未验证的部分。"
         return RelayDecision(body: text, direction: .init(action: .handoff, to: destination, task: task))
     }
 
     func decision(state: RelayCheckpoint) throws -> RelayDecision {
-        let text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sendAttempt {
+            let request = DesktopRequest(id: sendAttempt, text: initialMessage, timeout: 0, resuming: true)
+            if text.contains(request.begin) || text.contains(request.end) {
+                guard let clean = request.receipt(from: text) else {
+                    throw BridgeError("收到的文字仍包含不完整的交接标记，请核对原窗口。")
+                }
+                text = clean
+            }
+        }
         guard !text.isEmpty, text.utf8.count <= BridgeStore.maxBodyBytes else {
             throw BridgeError("请粘贴有效回复，最大 512 KiB。")
         }

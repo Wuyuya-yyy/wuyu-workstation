@@ -146,7 +146,7 @@ struct BoardFeature: View {
         let color = lane.phase.color(p)
         let title = item.name(lane.job.to)
         let runtime = item.checkpoint.map { state in
-            state.plan.usesDesktop && lane.job.to == .gemini ? "Gemini 桌面端" : lane.job.to == .codex ? "Codex CLI" : RelayPlan.displayModel(state.plan.model(for: lane.job.to))
+            state.plan.usesDesktop && lane.job.to == .gemini ? (state.plan.autoDesktop ? "桌面自动交接" : "Gemini 桌面端") : lane.job.to == .codex ? "Codex CLI" : RelayPlan.displayModel(state.plan.model(for: lane.job.to))
                 .replacingOccurrences(of: "Gemini 4 ", with: "")
                 .replacingOccurrences(of: "Claude ", with: "")
         } ?? ""
