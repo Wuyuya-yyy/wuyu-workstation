@@ -129,7 +129,8 @@ struct AgentDock: View {
             Button { model.onToggleMainWindow?() } label: {
                 StationBadge(size: end * 0.93)
                     .frame(width: end, height: end).contentShape(Circle())
-            }.buttonStyle(.plain).help("展开或隐藏工作站。拖动边缘调整长宽，双击边缘重置。").accessibilityLabel("展开或隐藏无语工作站")
+            }.buttonStyle(.plain).onHover { model.onBoardHover?(nil, $0) }
+                .accessibilityLabel("展开或隐藏无语工作站").accessibilityHint("悬停查看全员接力，拖动边缘调整长宽")
                 .position(geometry.point(0))
             ForEach(Array(Self.agents.enumerated()), id: \.element) { index, client in
                 clientButton(client)
@@ -159,31 +160,20 @@ struct AgentDock: View {
     }
 
     private func clientButton(_ client: Client) -> some View {
-        let jobs = model.threads.filter { $0.isActive && $0.waitingFor?.group == client }
+        let phase = model.board.badge(for: client)
         let running = stage.runningClients.contains { $0.group == client }
-        let busy = jobs.contains { $0.status == .inProgress }
-        let failed = jobs.contains { $0.latest.delivery?.state == .failed || $0.latest.executionFailure != nil || $0.root.relay?.phase == .failed }
         let picked = stage.activeLayout?.involvedClients.contains { $0.group == client } == true
         let hot = hovering == client || incoming?.to.group == client
-        let name = "\(client.groupName) · \(running ? "已打开" : "未打开") · \(jobs.count) 个待办"
-        let accent = failed ? Color.red : RGBColor(hex: 0x53E5B0).color
-        return Button { model.focusTab(client) } label: {
+        let name = "\(client.dockLabel) · \(running ? "客户端已打开" : "客户端未打开") · \(phase?.label ?? "暂无待办")"
+        return Button { model.focusTab(client.dockClient) } label: {
             ZStack {
                 AgentAvatar(client: client, diameter: 39, active: hot || picked)
-                if !jobs.isEmpty || running {
-                    Circle().trim(from: 0, to: failed ? 1 : busy ? 0.74 : (jobs.isEmpty ? 0.18 : 0.43))
-                        .stroke(accent.opacity(running || !jobs.isEmpty ? 0.94 : 0.50), style: StrokeStyle(lineWidth: 1.65, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 40.5, height: 40.5)
-                }
-                if failed || incoming?.to.group == client || incoming?.from.group == client {
-                    let icon = failed ? "exclamationmark.circle.fill" : incoming?.from.group == client ? "paperplane.fill" : "envelope.fill"
-                    Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(failed ? Color.red : .white)
-                        .padding(2).background(.black, in: Circle()).offset(x: 16, y: -14)
-                } else if !jobs.isEmpty {
-                    Circle().fill(accent).frame(width: 7, height: 7)
-                        .overlay(Circle().stroke(.black, lineWidth: 1)).offset(x: 15, y: -14)
+                if phase?.needsAttention != true && (incoming?.to.group == client || incoming?.from.group == client) {
+                    Image(systemName: incoming?.from.group == client ? "paperplane.fill" : "envelope.fill")
+                        .font(.system(size: 9, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 15, height: 15).background(.black, in: Circle()).offset(x: 14, y: -13)
+                } else {
+                    AgentStatusMark(phase: phase, running: running).offset(x: 14, y: -13)
                 }
             }
             .frame(width: 41, height: 41).contentShape(Circle())
@@ -192,8 +182,33 @@ struct AgentDock: View {
         }
         .buttonStyle(.plain).onHover { inside in
             if inside { hovering = client } else if hovering == client { hovering = nil }
+            model.onBoardHover?(client, inside)
         }
-        .accessibilityLabel(name).help(name + "。右键可查看待办和分屏。")
+        .accessibilityLabel(name).accessibilityHint("悬停查看接力，点击打开客户端，右键查看待办和分屏")
+    }
+}
+
+struct AgentStatusMark: View {
+    let phase: BoardPhase?
+    let running: Bool
+    private var accent: Color {
+        switch phase {
+        case .failed: RGBColor(hex: 0xFF798A).color
+        case .needsUser, .limit, .paused: RGBColor(hex: 0xFFBB61).color
+        case .working: RGBColor(hex: 0x53E5B0).color
+        default: RGBColor(hex: 0xA3BBFB).color
+        }
+    }
+    var body: some View {
+        if let phase {
+            Image(systemName: phase.icon).font(.system(size: 9, weight: .bold))
+                .foregroundStyle(accent).frame(width: 15, height: 15).background(.black, in: Circle())
+                .overlay(Circle().strokeBorder(accent.opacity(0.48), lineWidth: 0.75))
+                .accessibilityHidden(true)
+        } else if running {
+            Circle().fill(Color.white.opacity(0.82)).frame(width: 6, height: 6)
+                .overlay(Circle().stroke(.black, lineWidth: 1)).accessibilityHidden(true)
+        }
     }
 }
 

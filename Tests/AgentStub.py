@@ -7,6 +7,29 @@ import time
 def send(d):
     print(json.dumps({"jsonrpc":"2.0", **d}), flush=True)
 
+if sys.argv[1] == "app-server":
+    assert sys.argv[2:] == ["--listen","stdio://"]
+    init = json.loads(sys.stdin.readline())
+    assert init["method"] == "initialize"
+    send({"id":init["id"],"result":{"userAgent":"fixture"}})
+    assert json.loads(sys.stdin.readline())["method"] == "initialized"
+    read = json.loads(sys.stdin.readline())
+    assert read["method"] == "account/rateLimits/read" and read["params"] == {}
+    send({"id":read["id"],"result":{"rateLimitsByLimitId":{"codex":{
+         "primary":{"windowDurationMins":300, "usedPercent":26, "resetsAt":1924992000},
+         "secondary":{"windowDurationMins":10080, "usedPercent":65}
+    }}, "rateLimits":{"primary":{"usedPercent":96}}, "account":"SENTINEL"}})
+    raise SystemExit(0)
+
+if sys.argv[1] == "usage":
+    assert sys.argv[2:] == ["--json"]
+    print(json.dumps({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+        {"name":"Gemini","buckets":[{"id":"gemini-neon-5h","remaining_fraction":0.84,
+            "reset_time":"2031-01-01T00:00:00.000Z"}]},
+        {"name":"Third party","buckets":[{"window":"weekly","remainingFraction":0.12}]}
+    ]}}},indent=2))
+    raise SystemExit(0)
+
 if sys.argv[1] == "exec":
     arg = sys.stdin.read()
     if arg == "hang":
@@ -16,7 +39,7 @@ if sys.argv[1] == "exec":
         raise SystemExit(4)
     print('{"type":"turn.started"}')
     print('{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}')
-    print('{"type":"turn.completed"}')
+    print('{"type":"turn.completed","usage":{"input_tokens":110,"cached_input_tokens":45,"output_tokens":20}}')
     if arg == "partial":
         raise SystemExit(2)
     raise SystemExit(0)
@@ -64,6 +87,8 @@ for line in sys.stdin:
             raise SystemExit(2)
         def update(session,kind,chunk):
             send({"method":"session/update","params":{"sessionId":session, "update":{"sessionUpdate":kind,"content":{"type":"text","text":chunk}}}})
+        for sid, kind, amount in [("wrong","token_usage",500),("s","usage_update",333),("s","token_usage",80),("s","token_usage",55)]:
+            send({"method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":kind,"used":amount,"usage":{"totalTokens":amount}}}})
         update("wrong","agent_message_chunk","SENTINEL")
         update("s","agent_thought_chunk","SENTINEL")
         if prompt == "quota":

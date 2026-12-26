@@ -111,9 +111,20 @@ done
     "$root/ConversationPane.swift" \
     "$root/SessionInspector.swift" \
     "$root/TimelineRail.swift" \
+    "$root/BoardGeometry.swift" \
+    "$root/BoardPanel.swift" \
+    "$root/RelayBoardView.swift" \
+    "$root/ReviewComparison.swift" \
+    "$root/RelayRouteView.swift" \
+    "$root/RelayTour.swift" \
+    "$root/RelayBoard.swift" \
     "$root/DockActions.swift" \
     "$root/AgentDock.swift" \
+    "$root/QuotaView.swift" \
+    "$root/QuotaReading.swift" \
     "$root/AgentTransport.swift" \
+    "$root/GeminiTurn.swift" \
+    "$root/GeminiTransferView.swift" \
     "$root/TeamRelay.swift" \
     "$root/RelayViews.swift" \
     "$root/BridgeUI.swift" \

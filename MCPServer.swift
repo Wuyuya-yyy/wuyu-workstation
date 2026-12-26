@@ -30,7 +30,7 @@ struct MCPServer: Sendable {
             return okResponse(id: id!, result: [
                 "protocolVersion": requestedVersion,
                 "capabilities": ["tools": ["listChanged": false]],
-                "serverInfo": ["name": "wuyu-workstation", "version": "3.1.0"],
+                "serverInfo": ["name": "wuyu-workstation", "version": "3.2.0"],
             ])
         case "ping":
             return okResponse(id: id!, result: [:])

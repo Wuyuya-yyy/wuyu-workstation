@@ -246,7 +246,7 @@ struct SessionInspector: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(root.subject).workstationFont(15, weight: .semibold)
                 if let state = root.root.relay {
-                    section("\(state.plan.mode.title) · \(state.phase.title)")
+                    section("\(state.plan.mode.title) · \(state.displayPhase)")
                     Text("已完成 \(state.turnCount) 轮 · 最多 \(state.plan.maxTurns) 轮 · \(state.plan.access.title)")
                         .workstationFont(11.5).foregroundStyle(colors.muted)
                     ForEach(state.plan.participants) { agent in
@@ -302,7 +302,7 @@ struct SessionInspector: View {
                             ClientGlyph(client: branch.root.to, size: 16).foregroundStyle(colors.signal(branch.root.to))
                             Text(branch.subject).workstationFont(12.5).lineLimit(1)
                             Spacer()
-                            Text(branch.status.label).workstationFont(11).foregroundStyle(colors.muted)
+                            Text(branch.root.relay?.displayPhase ?? branch.status.label).workstationFont(11).foregroundStyle(colors.muted)
                             Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(colors.quiet)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)

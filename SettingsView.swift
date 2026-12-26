@@ -46,6 +46,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     appearanceSection
+                    BoardSettings()
                     themeSection
                     accessibilitySection
                     clientBindingsSection
@@ -543,7 +544,7 @@ struct SettingsView: View {
                     Text("直跑 Codex 推理强度")
                         .font(.system(size: 11.5, weight: .medium))
                     Spacer()
-                    ReasoningEffortPicker(selection: $codexEffort)
+                    WorkstationSegments(selection: $codexEffort, levels: ["low", "medium", "high", "xhigh"], title: "直跑 Codex 推理强度")
                         .frame(width: 294)
                 }
                 HStack(spacing: 10) {
@@ -656,10 +657,11 @@ struct MCPHealthStatus {
 
 /// Each segment gets exactly a quarter of the proposed content width. The native
 /// segmented picker's intrinsic width can exceed its SwiftUI frame on macOS.
-struct ReasoningEffortPicker: View {
+struct WorkstationSegments: View {
     @Binding var selection: String
     @Environment(\.workstationPalette) private var palette
-    private let levels = ["low", "medium", "high", "xhigh"]
+    let levels: [String]
+    let title: String
 
     var body: some View {
         HStack(spacing: 0) {
@@ -676,7 +678,7 @@ struct ReasoningEffortPicker: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Codex \(level)")
+                .accessibilityLabel(level)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -684,7 +686,7 @@ struct ReasoningEffortPicker: View {
         .background(palette.hover, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.line, lineWidth: 0.7).allowsHitTesting(false))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("直跑 Codex 推理强度")
+        .accessibilityLabel(title)
     }
 }
 
@@ -748,6 +750,67 @@ struct CapsuleControls: View {
             Text("\(Int(value.wrappedValue.rounded())) pt").font(.system(size: 11.5)).monospacedDigit().foregroundStyle(palette.muted)
             Slider(value: value, in: Double(range.lowerBound)...Double(range.upperBound))
                 .frame(width: 220).accessibilityLabel("头像胶囊\(title)")
+        }
+    }
+}
+
+struct BoardSettings: View {
+    @Environment(\.workstationPalette) private var palette
+    @AppStorage(GoogleRoute.key) private var route = GoogleRoute.antigravity
+    @AppStorage(BoardPreferences.hover) private var boardTrigger = BoardPreferences.Trigger.dwell.rawValue
+    @AppStorage(BoardPreferences.alerts) private var boardAlerts = true
+    @AppStorage(BoardPreferences.titles) private var showNoticeTitles = false
+    @AppStorage(BoardPreferences.sound) private var boardSound = true
+
+    private var divider: some View { Rectangle().fill(palette.line).frame(height: 1) }
+
+    private func row<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(palette.ink)
+            Spacer()
+            control()
+        }.padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("接力看板与提醒").font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.muted)
+            VStack(spacing: 0) {
+                row("Gemini 运行端") {
+                    WorkstationSegments(selection: Binding(get: { route.label }, set: { title in
+                        if let target = GoogleRoute.allCases.first(where: { $0.label == title }) { route = target }
+                    }), levels: GoogleRoute.allCases.map(\.label), title: "Gemini 运行端").frame(width: 295)
+                }
+                Text(route == .desktop ? "使用独立 Gemini。确认回信后继续协作，暂不调用反重力和其 Claude 实例。"
+                                       : "使用反重力的 ACP 运行端，可选两个 Gemini 实例和 Claude。切换不改写既有任务。")
+                    .font(.system(size: 11)).foregroundStyle(palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 11)
+                divider.padding(.horizontal, 14)
+                row("在头像上打开看板") {
+                    WorkstationSegments(selection: $boardTrigger, levels: BoardPreferences.Trigger.allCases.map(\.rawValue),
+                                        title: "看板打开方式").frame(width: 295)
+                }
+                Text("悬停无语头像看全员，悬停成员看相关任务。也可以从菜单栏打开，或在工作站按 ⌥⌘B。")
+                    .font(.system(size: 11)).foregroundStyle(palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 11)
+                divider.padding(.horizontal, 14)
+                row("收到回信、完成或遇阻时显示边缘提醒") {
+                    Toggle("边缘提醒", isOn: $boardAlerts).labelsHidden().toggleStyle(.switch)
+                }
+                divider.padding(.horizontal, 14)
+                row("在提醒里显示会话标题") {
+                    Toggle("提醒里显示标题", isOn: $showNoticeTitles).labelsHidden().toggleStyle(.switch)
+                }.disabled(!boardAlerts)
+                divider.padding(.horizontal, 14)
+                row("来信与完成提示音") {
+                    Toggle("提示音", isOn: $boardSound).labelsHidden().toggleStyle(.switch)
+                }
+                Text("提醒不显示正文。近 24 小时统计仅来自工作站的未归档回信，不读取其他应用的聊天记录。")
+                    .font(.system(size: 11)).foregroundStyle(palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 12)
+            }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 11))
+            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(palette.line) }
         }
     }
 }

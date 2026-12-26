@@ -35,6 +35,8 @@ final class TeamRelay: ObservableObject {
     let store: BridgeStore
     let transport: any AgentTransport
     @Published private(set) var live: [UUID: RelayLive] = [:]
+    @Published private(set) var desktopTurns = [UUID: GeminiTurn]()
+    private var replies = [UUID: CheckedContinuation<RelayDecision, Error>]()
     private var tasks = [UUID: Task<Void, Never>]()
     private var workers = [UUID: [UUID]]()
     var onRefresh: (() -> Void)?
@@ -81,7 +83,42 @@ final class TeamRelay: ObservableObject {
         live[threadID]?.stopping = true
         live[threadID]?.text = "正在停止当前运行端…"
         task.cancel()
+        replies.removeValue(forKey: threadID)?.resume(throwing: CancellationError())
+        desktopTurns[threadID] = nil
         for child in workers[threadID] ?? [] { stop(child) }
+    }
+
+    func desktopTurn(for threadID: UUID) -> GeminiTurn? {
+        desktopTurns[threadID] ?? workers[threadID]?.compactMap { desktopTurns[$0] }.first
+    }
+
+    /// Waiting here suspends a Swift task, not an inference process. Keep the
+    /// same lease and packet identity as an automated turn. A cancellation or
+    /// relaunch cannot convert clipboard contents into a response.
+    private func waitForDesktop(_ turn: GeminiTurn) async throws -> RelayDecision {
+        try Task.checkCancellation()
+        let id = turn.threadID
+        live[id]?.text = "请打开 Gemini 交接卡，确认发送和回信"
+        defer { desktopTurns[id] = nil; replies[id] = nil }
+        return try await withCheckedThrowingContinuation { continuation in
+            replies[id] = continuation
+            desktopTurns[id] = turn
+        }
+    }
+
+    func submit(_ turn: GeminiTurn) throws {
+        let id = turn.threadID
+        guard desktopTurns[id]?.id == turn.id, let pending = replies[id],
+              let live = live[id], !live.stopping, live.runID == turn.runID,
+              let state = try store.readThread(id).root.relay, state.waitingForDesktop,
+              state.id == turn.runID, state.lastPacketID == turn.packetID,
+              state.turnCount + 1 == turn.number else {
+            throw BridgeError("这次交接已暂停或发生变化，请返回会话查看。")
+        }
+        let decision = try turn.decision(state: state)
+        replies[id] = nil
+        desktopTurns[id] = nil
+        pending.resume(returning: decision)
     }
 
     func stopAll() {
@@ -152,25 +189,36 @@ final class TeamRelay: ObservableObject {
                         material += "\n【\(child.latest.from.label) 的独立复核】\n\(child.latest.body.prefix(15000))"
                     }
                 }
-                let prompt = try RelayRules.prompt(thread: thread, state: state, supplemental: material)
-                let work = AgentWork(client: current, plan: state.plan, prompt: prompt,
-                                     workspace: project.map { URL(fileURLWithPath: $0, isDirectory: true) })
                 let packetID = thread.latest.id
-                let answer = try await transport.perform(work) { [weak self] event in
-                    Task { @MainActor [weak self] in
-                        self?.update(event, id: id, runID: runID, packetID: packetID, client: current, turn: turn)
+                let reply: RelayDecision
+                let runtime: String
+                var summary: RunSummary?
+                if state.waitingForDesktop {
+                    let exchange = GeminiTurn(thread: thread, state: state, material: material)
+                    reply = try await waitForDesktop(exchange)
+                    runtime = state.plan.runtime(for: current)
+                } else {
+                    let prompt = try RelayRules.prompt(thread: thread, state: state, supplemental: material)
+                    let work = AgentWork(client: current, plan: state.plan, prompt: prompt,
+                                         workspace: project.map { URL(fileURLWithPath: $0, isDirectory: true) })
+                    let answer = try await transport.perform(work) { [weak self] event in
+                        Task { @MainActor [weak self] in
+                            self?.update(event, id: id, runID: runID, packetID: packetID, client: current, turn: turn)
+                        }
                     }
+                    reply = try RelayDecision.parse(answer.text)
+                    runtime = answer.runtime
+                    summary = answer.summary
                 }
                 try Task.checkCancellation()
-                let reply = try RelayDecision.parse(answer.text)
-                let commit = try RelayRules.advance(state, result: reply, runtime: answer.runtime,
+                let commit = try RelayRules.advance(state, result: reply, runtime: runtime,
                                                     elapsed: Date().timeIntervalSince(start),
                                                     pendingSteps: thread.workflowSteps.filter { $0.completedPacketID == nil })
                 let returnClient = thread.latest.from == current
                     ? state.plan.participants.first(where: { $0 != current }) : thread.latest.from
                 _ = try store.reply(to: packetID, from: current, body: reply.body,
                                     nextTo: commit.state.next ?? returnClient,
-                                    markDone: commit.state.phase == .completed, runSummary: answer.summary, relayCommit: commit)
+                                    markDone: commit.state.phase == .completed, runSummary: summary, relayCommit: commit)
                 expectedTurns += 1
                 onRefresh?()
                 if !commit.state.isActive {

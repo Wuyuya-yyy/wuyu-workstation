@@ -14,16 +14,62 @@
 
 <p align="center">
   <strong>让 AI 在 Mac 上互相提问、分工复核，把结果交回给你。</strong><br>
-  一条时间线看清谁接了任务、谁回了信、哪一步还在等。
+  3.2 · 在屏幕边缘看进度，并排核对回复，选几段带到新项目。
 </p>
 
 <p align="center">
-  <a href="#协作演示">演示解读</a> &nbsp;·&nbsp;
+  <a href="#接力看板">接力看板</a> &nbsp;·&nbsp;
+  <a href="#协作演示">真实回放</a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#gemini-桌面交接">Gemini 桌面交接</a> &nbsp;·&nbsp;
   <a href="#工作站界面">界面预览</a> &nbsp;·&nbsp;
   <a href="#协作成员">协作成员</a> &nbsp;·&nbsp;
   <a href="#开发与验证">开发者指南</a>
 </p>
+
+## 接力看板
+
+<table>
+  <tr>
+    <td width="54%" align="center">
+      <a href="docs/media/3.2/relay-tour.gif"><img src="docs/media/3.2/relay-tour.gif" width="100%" alt="四步离线演示。Codex 派出两份复核，两个 Gemini 实例分别交回意见，最后由 Codex 汇总。"></a>
+      <br><sub>3.2 原生界面 · 四步离线示例</sub>
+    </td>
+    <td width="46%" valign="middle">
+      <strong>现在还差谁的回复？</strong>
+      <p>把指针移到屏幕边缘，悬停无语头像看全员，悬停某位成员只看相关会话。工作站内也可以按 <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>B</kbd>。</p>
+      <p>两份复核归到同一项任务里。实线表示已交回，虚线表示还在等。点击头像或分支可查看原文。</p>
+      <a href="docs/media/3.2/tracking.png"><img src="docs/media/3.2/tracking.png" width="100%" alt="单行接力条正在跟踪一项任务，显示两份复核已收到一份。"></a>
+      <p>点收拢箭头，只保留这一项的接力条。点标题回到会话，点展开箭头看完整分工。</p>
+    </td>
+  </tr>
+</table>
+
+**不用登录就能试。** 在新会话首页点「试试接力看板」，依次看分派、首份回信、交回和汇总。示例只在内存里运行，不写入黑板，也不调用模型。
+
+[运行中的看板](docs/media/3.2/board.png) · [等待你交接](docs/media/3.2/waiting.png) · [边缘提醒](docs/media/3.2/alert.png) · [看板设置](docs/media/3.2/preferences.png)
+
+### 复核对照与摘录交接
+
+例如，给论文阅读器做批注导出时，一位成员核查封面页码，另一位检查跨页跳转。点「复核对照」，可以在同一屏看到各自的任务、模型、用时和回复。点「原文」就能找到那一轮。
+
+<p align="center">
+  <a href="docs/media/3.2/review.png"><img src="docs/media/3.2/review.png" width="100%" alt="两份独立复核并排展示，左侧已摘录，右侧可以继续选择。"></a>
+</p>
+
+想把几份结论交给新团队时，先点回复旁的书签。可以跨会话、跨项目选取最多 8 条，在[整理摘录](docs/media/3.2/excerpts.png)中删改、补充目标，再展开「预览新任务正文」。目标、摘录和格式文字合计最多 18,000 字。
+
+新任务默认使用「仅会话」。工作站不会自动附加原项目路径、标题、附件或其余历史。**摘录正文里已有的内容仍会传递**，请在点击「开始协作」前核对。已选列表只在本次运行中保留。
+
+### 提醒与用量
+
+- 收到手动回信、整组完成或需要处理时，在屏幕边缘提醒。并行分支回信只更新进度。提醒默认隐藏标题和正文，可在设置中单独关闭提醒或提示音。
+- 近 24 小时的柱形图按小时统计工作站里未归档的回信。Token 仅累加运行端随回信上报的用量，部分回信有读数时会显示覆盖份数。工作站不扫描其他客户端的历史。
+- 在「查额度」中点击查询，工作站才会向所选官方运行端读取额度。支持 [Codex 的额度窗口](https://developers.openai.com/codex/app-server/)和 [Antigravity 的模型组额度](https://antigravity.google/docs/cli/commands/usage/)。结果仅留在内存中，过了重置时间会提示刷新。独立 Gemini 和 DSH 的额度请在对应客户端查看。
+
+## 协作演示
+
+以下是 **3.1 真实协作回放**，展示 Codex 与 Antigravity 的自动交接。上方 3.2 看板动图和新版界面截图使用隔离示例数据。
 
 <p align="center">
   <a href="https://github.com/Wuyuya-yyy/wuyu-workstation/raw/refs/heads/main/docs/media/handoff.mp4">
@@ -37,8 +83,6 @@
   <a href="docs/media/handoff.mp4">查看文件详情</a>
 </p>
 
-## 协作演示
-
 Codex 写好页码压缩函数后，Gemini 提出一个容易漏掉的情况。如果输入的页码全都相同，比如 `[7, 7, 7]`，结果应该只有一个 `"7"`。工作站把建议交回给 Codex，Codex 随即补上测试，确认结果正确。
 
 上方动图完整展示了这段 24 秒的演示。视频在工作站原生界面中回放真实的模型回复，缩短了等待时间。
@@ -51,7 +95,7 @@ Codex 写好页码压缩函数后，Gemini 提出一个容易漏掉的情况。�
 
 ## 快速开始
 
-**v3.1.2** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
+**v3.2.0** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
 
 准备好 Xcode Command Line Tools，在终端运行以下命令。
 
@@ -64,13 +108,34 @@ cd wuyu-workstation
 
 应用会安装到 `~/Applications/无语工作站.app`。如果已安装旧版，请先退出旧版再启动。
 
-**先看效果**　点侧栏「时间线示例」，试试跳转原文和查看子会话。这个示例可以离线使用，不调用模型。
+**先看效果**　新会话首页有「试试接力看板」和「查看时间线示例」。两种示例都能离线使用。
 
-**发起第一次协作**　登录所需的[运行端](#协作成员)，按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，选 Codex 当负责人，保留两个 Gemini 实例。选「并行分工」和「仅会话」，输入任务后点「开始协作」。
+**通过 Antigravity 发起协作**　登录所需的[运行端](#协作成员)，按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，选 Codex 当负责人，保留两个 Gemini 实例。选「并行分工」和「仅会话」，输入任务后点「开始协作」。
 
 > 请为一次五分钟的操作系统课程展示拟一份讲解提纲。先写初稿，请一位同伴核查知识点，另一位找容易误解的例子。最后按分钟列出修订版，附两道课堂提问。
 
 已有会话也能继续交接。输入补充要求后点「交给团队」，或者直接点「自动接力」沿用现有上下文。
+
+## Gemini 桌面交接
+
+只有独立 Gemini 桌面端时，在「设置 → 接力看板与提醒 → Gemini 运行端」选 **Gemini 桌面端**。此时合并头像直接打开 Gemini，新建协作不会查询 Antigravity 的模型列表，也不会调用它提供的 Claude。
+
+1. 按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>。保留 Codex 负责的「全员会审」，流程为 **Codex 起草 → Gemini 复核 → Codex 汇总**。
+2. 看到「等待 Gemini 回信」时，点「交接卡」。核对或删改准备交出的文字，点「复制并打开 Gemini」，在 Gemini 新对话中粘贴并发送。
+3. 把回复贴回卡片，点「确认并交给 Codex」。工作站将回复挂到对应的原消息上，并按原计划继续。
+
+<table>
+  <tr>
+    <td width="49%" align="center"><strong>桌面模式配置</strong></td>
+    <td width="51%" align="center"><strong>核对任务和回复</strong></td>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/media/3.2/gemini-team.png"><img src="docs/media/3.2/gemini-team.png" width="100%" alt="Codex 和 Gemini 桌面端组成两人会审，Claude 停用，DSH 未勾选。"></a></td>
+    <td valign="top"><a href="docs/media/3.2/gemini-card.png"><img src="docs/media/3.2/gemini-card.png" width="100%" alt="Gemini 桌面交接卡，上方可编辑任务，下面粘贴回复，由用户确认继续。"></a></td>
+  </tr>
+</table>
+
+工作站不监视剪贴板，复制也不会记作送达。点「稍后处理」可在本次运行中回到同一张卡。暂停或退出会丢弃卡片里的未提交草稿，已确认的回信仍会保留。切换运行端不会改写旧方案，原方案不可用时可重新分工，或摘录需要的内容重新开始。
 
 ## 工作站界面
 
@@ -109,6 +174,7 @@ cd wuyu-workstation
 
 | 操作 | 快捷键或手势 |
 | --- | --- |
+| 打开或收回接力看板 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>B</kbd> |
 | 设置外观、字号、头像与停靠位置 | <kbd>⌘</kbd> <kbd>,</kbd> |
 | 显示或隐藏会话列表 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>S</kbd> |
 | 显示或隐藏时间线 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>I</kbd> |
@@ -128,11 +194,12 @@ cd wuyu-workstation
 | 成员 | 运行方式 | 使用提示 |
 | --- | --- | --- |
 | **Codex** | [Codex CLI](https://developers.openai.com/codex/noninteractive/) | 先完成官方登录。可根据项目权限检查、实现和验证代码。 |
+| **Gemini 桌面端** | [桌面交接卡](#gemini-桌面交接) | 在桌面应用里选择模型，手动发送和带回回复。 |
 | **Gemini · 反重力** | [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) | 同一入口可以开两个独立实例，分别选择 Neon、Carbon 或 Hydrogen。支持 Neon XHigh。 |
 | **Claude** | Antigravity 提供的 Sonnet 或 Opus | 默认未勾选。使用第三方模型额度，额度不足时暂停。 |
 | **DSH** | [DeepSeek Harness](https://www.deepseek.com/harness/) 的 [ACP 接口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/acp-app/README.md) | 默认未勾选。使用前在官方运行端配置凭据并确认计费方式。 |
 
-默认组合为 **Codex + Gemini ① + Gemini ②**。两个 Gemini 实例各自保留上下文。需要单独的 Gemini 桌面应用时，右键点击合并入口即可打开。模型列表由本机运行端提供，启动前会核对模型与推理档位，不会自动降档。
+首次安装默认使用 Antigravity 模式，组合为 **Codex + Gemini ① + Gemini ②**。两个实例各自保留上下文。自动运行时会核对所选 ACP 模型与推理档位，不自动降档。Gemini 头像左键打开当前选定的客户端，右键可选择另一个入口。
 
 ### 怎么选交接方式
 
@@ -143,7 +210,7 @@ cd wuyu-workstation
 | 并行分工 | 同时查错、补测试、找遗漏 | 负责人先给初稿，至少两位同伴独立复核，收齐后合并。 |
 | 已有工作流 | 接手旧任务 | 从还没完成的阶段继续。 |
 
-默认最多 **6 轮**，每轮 **12 分钟**，可以在启动前修改。暂停会保留已完成的回执。中断后从主会话点「继续」，已完成的分支会跳过。任务需要补充条件或达到轮数上限时，可以补充要求后重新分工。
+默认最多 **6 轮**，每个自动轮次限时 **12 分钟**，可以在启动前修改。桌面交接等待人工确认时没有倒计时。暂停会保留已完成的回执。中断后从主会话点「继续」，已完成的分支会跳过。任务需要补充条件或达到轮数上限时，可以补充要求后重新分工。
 
 ### 项目权限
 
@@ -165,11 +232,12 @@ cd wuyu-workstation
 ./bridge apps
 ./bridge threads
 ./Tests/check
+./Tests/render --board-only
 ./Tests/render --dock-only
 ./Tests/render
 ```
 
-[离线检查](Tests/check) 使用临时目录和模拟运行端。它覆盖消息关系、并发写入、交接、暂停续跑和悬浮栏几何。[窗口测试](Tests/WindowProbe.swift) 使用独立应用标识，截图输出到 `.build/qa/views`。
+[离线检查](Tests/check) 使用临时目录和模拟运行端。它覆盖消息关系、并发写入、分支会合、摘录隔离、桌面交接、暂停续跑、用量解析和悬浮栏几何。[窗口测试](Tests/WindowProbe.swift) 使用独立应用标识，截图输出到 `.build/qa/views`。
 
 [交接测试](Tests/LiveRelay.swift)、[项目复核](Tests/LiveProject.swift)和[并行测试](Tests/LiveParallel.swift)需要显式启用和新的测试目录，运行时会消耗模型额度。它们与默认离线套件分开。
 
@@ -199,6 +267,10 @@ cd wuyu-workstation
 
 | 组件 | 源码 |
 | --- | --- |
+| 接力看板与边缘提醒 | [RelayBoard.swift](RelayBoard.swift) · [BoardPanel.swift](BoardPanel.swift) |
+| 并行复核对照 | [ReviewComparison.swift](ReviewComparison.swift) |
+| 独立 Gemini 交接 | [GeminiTurn.swift](GeminiTurn.swift) · [GeminiTransferView.swift](GeminiTransferView.swift) |
+| 额度读数解析 | [QuotaReading.swift](QuotaReading.swift) |
 | 路由规则与轮数上限 | [RelayPlan.swift](RelayPlan.swift) |
 | 并行分支、暂停与续跑 | [TeamRelay.swift](TeamRelay.swift) |
 | 运行端与模型核验 | [AgentTransport.swift](AgentTransport.swift) |
@@ -212,3 +284,5 @@ cd wuyu-workstation
   <a href="Resources/README.md">头像与图标来源</a> &nbsp;·&nbsp;
   <a href="Tests/Walkthrough.swift">演示回放源码</a>
 </p>
+
+悬停查看和回信提醒的交互参考了 [Agent HUD](https://github.com/jazzenchen/agent-hud-open)。分支会合、复核对照与摘录交接使用工作站自己的消息关系。

@@ -169,7 +169,8 @@ private struct ConversationEntry: View {
     private var actionText: String {
         if let record = packet.relayRecord {
             let time = SessionTimeline.duration(record.seconds)
-            return "第 \(record.turn) 轮 · \(record.runtime) · \(time)"
+            let usage = packet.runSummary?.reportedTokens.map { " · \($0.formatted()) Token" } ?? ""
+            return "第 \(record.turn) 轮 · \(record.runtime) · \(time)\(usage)"
         }
         if let summary = packet.runSummary, !summary.label.isEmpty { return summary.label }
         if event.failedDelivery { return "\(event.actionLine) · 未送达（\(packet.delivery?.detail ?? "投递失败")）" }
@@ -193,7 +194,7 @@ private struct ConversationEntry: View {
             if event.isUser {
                 HStack(alignment: .center, spacing: 8) {
                     Spacer(minLength: 12)
-                    controls.opacity(hovered || highlighted ? 1 : 0)
+                    controls.opacity(hovered || highlighted || model.excerptIDs.contains(packet.id) ? 1 : 0)
                     Text(packet.body)
                         .workstationFont(13.5).lineSpacing(3).foregroundStyle(Color.white)
                         .lineLimit(longContent && !expanded ? 8 : nil)
@@ -223,7 +224,7 @@ private struct ConversationEntry: View {
                         .workstationFont(10.5).monospacedDigit().foregroundStyle(colors.quiet)
                         .help(packet.createdAt.formatted())
                     Spacer(minLength: 2)
-                    controls.opacity(hovered || highlighted ? 1 : 0)
+                    controls.opacity(hovered || highlighted || model.excerptIDs.contains(packet.id) ? 1 : 0)
                 }
                 Text(actionText)
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
@@ -238,6 +239,13 @@ private struct ConversationEntry: View {
                 }
                 messageBody
                 if let branches = packet.relayRecord?.branches {
+                    if branches.count >= 2 {
+                        Button { model.compareReviews(BoardTarget(packet, in: owner.id)) } label: {
+                            Label("复核对照 · \(branches.count) 路", systemImage: "rectangle.split.2x1")
+                                .workstationFont(12, weight: .semibold).foregroundStyle(colors.returnLine)
+                                .padding(.horizontal, 10).padding(.vertical, 5).background(colors.successWash, in: Capsule())
+                        }.buttonStyle(.plain)
+                    }
                     ForEach(branches, id: \.id) { job in
                         Button { model.selectThread(job.id) } label: {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -289,6 +297,12 @@ private struct ConversationEntry: View {
         HStack(spacing: 0) {
             ControlGlyph("point.3.connected.trianglepath.dotted", "在时间线中定位", size: 12) { navigation.locate(packet.id, from: .conversation) }
                 .opacity(hovered || highlighted ? 1 : 0)
+            if !model.isReadOnly {
+                let picked = model.excerptIDs.contains(packet.id)
+                ControlGlyph(picked ? "bookmark.fill" : "bookmark", picked ? "从摘录交接中移除" : "加入摘录交接",
+                             active: picked, size: 12) { model.toggleExcerpt(packet.id) }
+                    .opacity(hovered || highlighted || picked ? 1 : 0)
+            }
             Menu { menuItems } label: {
                 Image(systemName: "ellipsis").font(.system(size: 13)).foregroundStyle(colors.quiet).frame(width: 21, height: 21)
             }
@@ -308,6 +322,10 @@ private struct ConversationEntry: View {
         }
         Button("复制正文") { if model.copy(packet.body) { model.report("已复制正文。") } }
         if !model.isReadOnly {
+            Button(model.excerptIDs.contains(packet.id) ? "从摘录交接中移除" : "加入摘录交接") { model.toggleExcerpt(packet.id) }
+            if !model.excerptIDs.isEmpty {
+                Button("整理摘录并交接（\(model.excerptIDs.count)）…") { model.reviewExcerpts() }
+            }
             Button("复制消息 ID") { if model.copy(packet.id.uuidString) { model.report("已复制消息 ID。") } }
             Divider()
             Button("回复这条消息…") { model.openReply(owner, to: packet) }.disabled(owner.root.relay?.isActive == true)
@@ -354,12 +372,13 @@ private struct InlineComposer: View {
                     AgentAvatar(client: target.group, diameter: 23)
                     Menu {
                         ForEach(Client.groups) { client in
-                            Button(client.groupName) { chosen = client }
+                            Button(client.dockLabel) { chosen = client.dockClient }
                                 .disabled(thread.currentStage != nil && thread.currentStage?.client.group != client)
                         }
                         Divider()
-                        Button("Gemini 桌面端（手动）") { chosen = .gemini }
-                            .disabled(thread.currentStage != nil && thread.currentStage?.client != .gemini)
+                        let other: Client = GoogleRoute.saved() == .desktop ? .antigravity : .gemini
+                        Button(other == .gemini ? "Gemini 桌面端（手动）" : "Antigravity") { chosen = other }
+                            .disabled(thread.currentStage != nil && thread.currentStage?.client != other)
                     } label: {
                         Text(target.groupShortName).font(.system(size: 12, weight: .medium)).lineLimit(1)
                     }.menuStyle(.borderlessButton).fixedSize().tint(colors.muted).help("提问对象")
@@ -383,9 +402,9 @@ private struct InlineComposer: View {
                 Button { model.openBranch(thread.latest, in: thread) } label: { Label("子会话", systemImage: "arrow.triangle.branch") }
                 Spacer(minLength: 2)
                 Button { model.openRelay(thread) } label: {
-                    Label(ready ? "交给团队" : "自动接力", systemImage: "play.fill")
+                    Label(ready ? "交给团队" : GoogleRoute.saved() == .desktop ? "团队接力" : "自动接力", systemImage: "play.fill")
                         .foregroundStyle(colors.accent)
-                }.help("让所选成员自动接收当前任务、交流并交接工作")
+                }.help("选择成员和权限，桌面端由你确认交接")
             }
             .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(colors.muted)
             .padding(.horizontal, 4)

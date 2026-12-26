@@ -14,6 +14,9 @@ struct RelaySetup: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workstationPalette) private var colors
     @State private var plan: RelayPlan
+    private let excerptMode: Bool
+    private let fetchCatalog: Bool
+    @State private var quotes: [RelayExcerpt]
     @State private var title = ""
     @State private var instruction = ""
     @State private var project = ""
@@ -25,7 +28,11 @@ struct RelaySetup: View {
     @State private var failure: String?
     @FocusState private var focused: Bool
 
-    init(existing: ConversationThread?, draft: String = "", lead: Client = .codex, onStart: @escaping (RelayDraft) throws -> Void) {
+    init(existing: ConversationThread?, draft: String = "", lead: Client = .codex,
+         excerpts: [RelayExcerpt] = [], fetchCatalog: Bool = true, onStart: @escaping (RelayDraft) throws -> Void) {
+        excerptMode = !excerpts.isEmpty
+        self.fetchCatalog = fetchCatalog
+        _quotes = State(initialValue: excerpts)
         self.existing = existing
         self.onStart = onStart
         let unfinished = existing?.workflowSteps.filter { $0.completedPacketID == nil } ?? []
@@ -38,6 +45,17 @@ struct RelaySetup: View {
         if members.count == 1 { members.append(members[0] == .codex ? .antigravity : .codex) }
         var initial = RelayPlan(mode: unfinished.isEmpty ? .adaptive : .workflow,
                                 participants: members, maxTurns: max(6, unfinished.count))
+        if GoogleRoute.saved() == .desktop {
+            if unfinished.isEmpty {
+                let requested = existing?.waitingFor ?? lead
+                initial = .desktop(lead: requested == .claude ? .codex : requested)
+            } else {
+                initial.desktopGemini = true
+                if initial.participants.count == 2, members[0] == .codex, unfinished.allSatisfy({ $0.client == .codex }) {
+                    initial.participants = [.codex, .gemini]
+                }
+            }
+        }
         for agent in Client.allCases where agent != .codex {
             if let saved = UserDefaults.standard.string(forKey: "workstation.model.\(agent.rawValue)"),
                RelayPlan.belongs(saved, to: agent) { initial.models[agent.rawValue] = saved }
@@ -54,6 +72,8 @@ struct RelaySetup: View {
     }
     private var canStart: Bool {
         guard !subject.isEmpty, existing != nil || !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if excerptMode && (try? RelayExcerpt.assemble(goal: instruction, excerpts: quotes)) == nil { return false }
+        guard !plan.usesDesktop || !plan.requiresAntigravity else { return false }
         return noLongerOffered == nil && plan.participants.count >= (plan.mode == .parallel ? 3 : 2)
             && (plan.access == .conversation || (!project.isEmpty && plan.participants.contains(.codex)))
     }
@@ -82,7 +102,7 @@ struct RelaySetup: View {
                 available[agent] = values.filter { RelayPlan.belongs($0, to: agent) }
             }
         } catch {
-            if !Task.isCancelled { catalogNote = "暂时无法刷新模型列表。启动前会再次核验，缺少所选档位会暂停。" }
+            if !Task.isCancelled { catalogNote = error.localizedDescription + " 启动前会再次核验，不会自动降档。" }
         }
         if !Task.isCancelled { updating = false }
     }
@@ -92,7 +112,7 @@ struct RelaySetup: View {
             HStack(spacing: 11) {
                 Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 19, weight: .medium))
                     .foregroundStyle(colors.accent)
-                Text(existing == nil ? "新建自动协作" : "在当前会话接力").font(.system(size: 17, weight: .semibold))
+                Text(excerptMode ? "摘录交接" : existing == nil ? (plan.usesDesktop ? "新建协作" : "新建自动协作") : "在当前会话接力").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Text("无语工作站").font(.system(size: 11.5, weight: .medium)).foregroundStyle(colors.quiet)
             }.padding(.horizontal, 21).frame(height: 54)
@@ -100,6 +120,7 @@ struct RelaySetup: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 17) {
                     assignment
+                    if excerptMode { excerptEditor }
                     strategy
                     members
                     permissions
@@ -112,7 +133,9 @@ struct RelaySetup: View {
                     Label(failure, systemImage: "exclamationmark.circle").font(.system(size: 12)).foregroundStyle(colors.danger)
                 }
                 HStack(spacing: 9) {
-                    Text("使用所选官方运行端的现有登录与额度。可随时暂停。")
+                    Text(plan.usesDesktop && plan.participants.contains(.gemini)
+                         ? "Gemini 由你确认发送和回信。其他成员使用所选运行端的额度。"
+                         : "使用所选官方运行端的现有登录与额度。可随时暂停。")
                         .font(.system(size: 11)).foregroundStyle(colors.muted).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button("取消") { dismiss() }.buttonStyle(WorkstationButtonStyle(.secondary)).keyboardShortcut(.cancelAction)
@@ -125,9 +148,9 @@ struct RelaySetup: View {
         .foregroundStyle(colors.ink).background(colors.canvas).tint(colors.accent)
         .environment(\.workstationTextScale, 1)
         .onAppear { focused = existing == nil }
-        .task(id: generation) { await refreshCatalog() }
+        .task(id: generation) { if fetchCatalog && !plan.usesDesktop { await refreshCatalog() } }
         .task(id: plan.participants.contains(.dsh) ? generation : -1) {
-            guard plan.participants.contains(.dsh) else { return }
+            guard fetchCatalog, plan.participants.contains(.dsh) else { return }
             do {
                 let options = try await NativeAgentTransport().catalog(for: .dsh)
                 if !Task.isCancelled { available[.dsh] = options }
@@ -160,7 +183,8 @@ struct RelaySetup: View {
                     .font(.system(size: 14, weight: .medium)).textFieldStyle(.plain)
                 ZStack(alignment: .topLeading) {
                     if instruction.isEmpty {
-                        Text("交代目标、约束和完成标准。比如，让 Codex 实现导出功能，交给另一位成员复核，再根据反馈修正。")
+                        Text(excerptMode ? "想让新团队如何使用下方摘录？例如，比较两份复核结论，列出冲突和验证方法。" :
+                                "交代目标、约束和完成标准。比如，让 Codex 实现导出功能，交给另一位成员复核，再根据反馈修正。")
                             .font(.system(size: 13)).foregroundStyle(colors.quiet).padding(.horizontal, 13).padding(.vertical, 10)
                     }
                     TextEditor(text: $instruction).scrollContentBackground(.hidden).font(.system(size: 13))
@@ -170,6 +194,51 @@ struct RelaySetup: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(focused ? colors.accent.opacity(0.8) : colors.line))
             }
         }
+    }
+
+    private var excerptEditor: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("选中的摘录 · \(quotes.count)", systemImage: "bookmark.fill")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(colors.returnLine)
+                Spacer()
+                Text("独立新会话").font(.system(size: 11, weight: .medium)).foregroundStyle(colors.muted)
+            }
+            note("可删改下方文字。来源标题只在此处显示。新团队收到目标和编辑后的摘录，不继承原项目、附件或历史。取消后不保留本页编辑。")
+            ForEach($quotes) { $quote in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 7) {
+                        Text(quote.author).font(.system(size: 12, weight: .semibold))
+                        Text(quote.sourceTitle).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(colors.muted).help(quote.sourceTitle)
+                        Spacer(minLength: 3)
+                        Text("\(quote.text.count) 字").monospacedDigit().foregroundStyle(colors.quiet)
+                        if quotes.count > 1 {
+                            Button("移除") { let id = quote.id; quotes.removeAll { $0.id == id } }
+                                .buttonStyle(.plain).foregroundStyle(colors.danger)
+                        }
+                    }.font(.system(size: 11.5))
+                    TextEditor(text: $quote.text).font(.system(size: 13))
+                        .scrollContentBackground(.hidden).padding(7).frame(height: 96)
+                        .background(colors.field, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(colors.line))
+                        .accessibilityLabel("\(quote.author) 的摘录")
+                }
+            }
+            if !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let result = try? RelayExcerpt.assemble(goal: instruction, excerpts: quotes) {
+                    DisclosureGroup("预览新任务正文 · \(result.count) 字") {
+                        Text(result).font(.system(size: 12)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(9)
+                            .background(colors.field, in: RoundedRectangle(cornerRadius: 8))
+                    }.font(.system(size: 12, weight: .medium))
+                } else {
+                    Text("请检查空白摘录，并将目标与摘录合计控制在 \(RelayExcerpt.maxCharacters) 字内。")
+                        .font(.system(size: 11.5)).foregroundStyle(colors.danger)
+                }
+            }
+        }
+        .padding(13).background(colors.successWash, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var strategy: some View {
@@ -203,8 +272,10 @@ struct RelaySetup: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 heading("协作成员")
-                ControlGlyph("arrow.clockwise", updating ? "正在获取模型" : "刷新本机可用模型", size: 11.5) { generation += 1 }
-                    .disabled(updating)
+                if !plan.usesDesktop || plan.participants.contains(.dsh) {
+                    ControlGlyph("arrow.clockwise", updating ? "正在获取模型" : "刷新本机可用模型", size: 11.5) { generation += 1 }
+                        .disabled(updating)
+                }
                 Spacer()
                 Text("负责人").font(.system(size: 11.5)).foregroundStyle(colors.muted)
                 Picker("负责人", selection: Binding(get: { plan.lead }, set: { lead in
@@ -221,11 +292,16 @@ struct RelaySetup: View {
             }
             .background(colors.surface, in: RoundedRectangle(cornerRadius: 11))
             .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(colors.line).allowsHitTesting(false))
-            if let absent = noLongerOffered {
+            if plan.usesDesktop && plan.requiresAntigravity {
+                note("旧工作流需要反重力。可在原对话中摘录需要的消息，以独立 Gemini 新建协作。")
+            } else if let absent = noLongerOffered {
                 Text("\(absent.label) 当前未提供所选档位，请手动改选。").font(.system(size: 11.5)).foregroundStyle(colors.danger)
             } else if let catalogNote { note(catalogNote) }
             if plan.participants.contains(.dsh) {
                 note("DSH 使用 DeepSeek Harness 自己的模型凭据，可能按量计费。请先在 DSH 配置可用凭据。")
+            }
+            if plan.usesDesktop {
+                note("请在 Gemini 桌面端选择模型，贴回回复后团队继续。可在设置中切换回反重力。")
             } else { note("Gemini 与 Claude 通过 Antigravity 运行。每轮会核对模型和推理档位，不自动降档。") }
         }
     }
@@ -233,20 +309,24 @@ struct RelaySetup: View {
     private func memberRow(_ agent: Client) -> some View {
         let included = plan.participants.contains { $0.group == agent }
         let google = agent == .antigravity
+        let desktop = google && plan.usesDesktop
+        let unavailable = agent == .claude && plan.usesDesktop
+        let title = desktop ? "Gemini 桌面端" : agent.groupName
         let two = plan.participants.contains(.antigravity) && plan.participants.contains(.gemini)
         let primary: Client = google && included && !plan.participants.contains(.antigravity) ? .gemini : agent
         return HStack(spacing: 10) {
-            Toggle(agent.groupName, isOn: Binding(get: { included }, set: { checked in
-                if checked { plan.participants.append(agent) }
+            Toggle(title, isOn: Binding(get: { included }, set: { checked in
+                if checked { plan.participants.append(desktop ? .gemini : agent) }
                 else { plan.participants.removeAll { $0.group == agent } }
             }))
             .labelsHidden().toggleStyle(.checkbox)
-            .disabled(plan.mode == .workflow || (included && plan.participants.allSatisfy { $0.group == agent }))
+            .disabled(unavailable || plan.mode == .workflow || (included && plan.participants.allSatisfy { $0.group == agent }))
             AgentAvatar(client: agent, diameter: 33, active: included)
             VStack(alignment: .leading, spacing: 2) {
-                Text(agent.groupName).font(.system(size: 12.5, weight: .semibold))
+                Text(title).font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(included ? colors.ink : colors.muted)
-                if google && included && plan.mode != .workflow {
+                if desktop { note("使用现有桌面登录") }
+                else if google && included && plan.mode != .workflow {
                     Button(two ? "移除第二实例" : "＋ 添加第二实例") {
                         if two { plan.participants.removeAll { $0 == .gemini } }
                         else if primary == .gemini { plan.participants.append(.antigravity) }
@@ -257,7 +337,12 @@ struct RelaySetup: View {
                 else if agent == .dsh { note("DeepSeek 独立授权") }
             }
             Spacer(minLength: 2)
-            if agent == .codex {
+            if desktop {
+                Label("核对后发送 · 粘贴回信", systemImage: "person.crop.circle.badge.checkmark")
+                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(colors.returnLine)
+            } else if unavailable {
+                Text("反重力已停用").font(.system(size: 11.5)).foregroundStyle(colors.quiet)
+            } else if agent == .codex {
                 Text("ChatGPT 登录 · Codex CLI").font(.system(size: 11.5)).foregroundStyle(colors.muted)
             } else {
                 VStack(alignment: .trailing, spacing: 5) {
@@ -366,8 +451,9 @@ struct RelaySetup: View {
             selected.projectPath = path
             selected.includeFiles = !files.isEmpty
             selected.sharedPaths = files.isEmpty ? nil : files
-            try onStart(RelayDraft(title: subject, body: instruction, workspace: path, plan: selected))
-            for member in selected.participants where member != .codex {
+            let body = excerptMode ? try RelayExcerpt.assemble(goal: instruction, excerpts: quotes) : instruction
+            try onStart(RelayDraft(title: subject, body: body, workspace: path, plan: selected))
+            for member in selected.participants where member != .codex && !(selected.usesDesktop && member == .gemini) {
                 UserDefaults.standard.set(selected.model(for: member), forKey: "workstation.model.\(member.rawValue)")
             }
         } catch { failure = error.localizedDescription }
@@ -383,7 +469,21 @@ struct RelayStatusView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let activity = team.live[thread.id] {
+            if let turn = team.desktopTurn(for: thread.id) {
+                HStack(spacing: 9) {
+                    AgentAvatar(client: .gemini, diameter: 30)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("等待 Gemini 桌面回信").font(.system(size: 12.5, weight: .semibold))
+                        Text("核对任务，带回回复后继续。").font(.system(size: 11.5)).foregroundStyle(colors.muted)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 1)
+                    Button("交接卡") { model.openGemini(turn) }
+                        .buttonStyle(WorkstationButtonStyle(.primary, compact: true))
+                    Button("暂停") { team.stop(thread.id) }
+                        .buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
+                }
+            } else if let activity = team.live[thread.id] {
                 HStack(spacing: 9) {
                     AgentAvatar(client: activity.client, diameter: 30, active: true)
                     VStack(alignment: .leading, spacing: 3) {

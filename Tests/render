@@ -14,6 +14,6 @@ fi
 sources=(*.swift)
 sources[(i)main.swift]=()
 if [[ " $* " != *" --reuse "* ]]; then
-    xcrun swiftc -swift-version 6 -j 4 -parse-as-library -Onone "${sources[@]}" Tests/WindowProbe.swift Tests/Walkthrough.swift -o "$probe/Contents/MacOS/WindowProbe"
+    xcrun swiftc -swift-version 6 -j 4 -parse-as-library -Onone "${sources[@]}" Tests/WindowProbe.swift Tests/BoardProbe.swift Tests/BoardIntegration.swift Tests/Walkthrough.swift -o "$probe/Contents/MacOS/WindowProbe"
 fi
 "$probe/Contents/MacOS/WindowProbe" "$output/views" "$@"

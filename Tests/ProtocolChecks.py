@@ -50,7 +50,7 @@ def run_cases(box):
         return json.loads(text)
     try:
         hello = rpc("initialize", {"protocolVersion":"2024-11-05"})
-        expect(hello["serverInfo"]["version"] == "3.1.0", "server version")
+        expect(hello["serverInfo"]["version"] == "3.2.0", "server version")
         names = {row["name"] for row in rpc("tools/list", {})["tools"]}
         expect(names == {"wuyu_" + action for action in ("create_workflow", "get_current", "list_threads",
                "submit_reply", "update_status", "read_thread", "send_message", "set_delivery")}, "all tools")

@@ -48,6 +48,7 @@ struct WindowProbe {
         model.themeStore.fontPercent = 100
         model.themeStore.appearance = .light
         let nav = model.navigation
+        if CommandLine.arguments.contains("--board-only") { try boardProbe(model); return }
         try dockProbe(model)
         if CommandLine.arguments.contains("--dock-only") { return }
         let view = BridgeView(model: model)
@@ -99,7 +100,7 @@ struct WindowProbe {
             nav.tab = tab
             try render(window, tab.rawValue)
         }
-        let setup = makeWindow(RelaySetup(existing: nil, onStart: { _ in })
+        let setup = makeWindow(RelaySetup(existing: nil, fetchCatalog: false, onStart: { _ in })
             .environment(\.workstationPalette, model.themeStore.palette(for: .light)), 650,
             min(760, max(455, (NSScreen.main?.visibleFrame.height ?? 850) - 92)))
         try render(setup, "relay-setup")
@@ -193,7 +194,7 @@ struct WindowProbe {
         nav.showSidebar = true
         window.setContentSize(NSSize(width: 1250, height: 730))
         settle(0.20)
-        let setupCurrent = makeWindow(RelaySetup(existing: model.selectedThread, draft: "请增加空白输入的检查。", onStart: { _ in })
+        let setupCurrent = makeWindow(RelaySetup(existing: model.selectedThread, draft: "请增加空白输入的检查。", fetchCatalog: false, onStart: { _ in })
             .environment(\.workstationPalette, model.themeStore.palette(for: .light)), 650,
             min(760, max(455, (NSScreen.main?.visibleFrame.height ?? 850) - 92)))
         try render(setupCurrent, "relay-existing")

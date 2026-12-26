@@ -9,7 +9,7 @@ enum DockPage: Equatable {
     var title: String {
         switch self {
         case .home: "无语工作站"
-        case .agent(let client): client.groupName
+        case .agent(let client): client.dockLabel
         case .split: "窗口分屏"
         case .edges: "停靠位置"
         case .avatars: "头像风格"
@@ -43,7 +43,8 @@ struct DockCommand {
         switch page {
         case .home:
             var rows = [
-                Self("新建自动协作", "plus.circle") { model.openRelay() },
+                Self("接力看板", "waveform.path.ecg") { model.onShowBoard?(nil) },
+                Self(GoogleRoute.saved() == .desktop ? "新建协作" : "新建自动协作", "plus.circle") { model.openRelay() },
                 Self("新建手动会话", "square.and.pencil") { model.openCompose(.custom) },
                 Self(model.isMainWindowVisible ? "收起工作台" : "展开工作台", "macwindow") { model.onToggleMainWindow?() },
                 Self(model.navigation.panelVisible ? "收回独立时间线" : "打开独立时间线", "point.3.connected.trianglepath.dotted") { model.onToggleTimelinePanel?() },
@@ -64,20 +65,23 @@ struct DockCommand {
             ]
             return rows
         case .agent(let client):
-            var rows = [Self("打开 \(client.label)", "arrow.up.forward.app") { model.focusTab(client) }]
+            let main = client.dockClient
+            var rows = [Self("打开 \(main.label)", "arrow.up.forward.app") { model.focusTab(main) }]
+            rows.append(Self("\(client.groupShortName) 的接力看板", "waveform.path.ecg") { model.onShowBoard?(client) })
             if client == .antigravity {
-                rows.append(Self("打开 Gemini 桌面端", "macwindow") { model.focusTab(.gemini) })
+                let alternate: Client = main == .gemini ? .antigravity : .gemini
+                rows.append(Self(alternate == .gemini ? "打开 Gemini 桌面端" : "打开 Antigravity", "macwindow") { model.focusTab(alternate) })
             }
-            let count = model.threads.count { $0.isActive && $0.waitingFor?.group == client.group }
+            let count = model.board.items.count { $0.responsibility(client) != nil }
             if count > 0 { rows.append(Self("待办会话 · \(count)", "tray", page: .waiting(client))) }
-            for other in Client.allCases where other != client {
-                rows.append(Self("与 \(other.label) 双拼", "rectangle.split.2x1") { model.applySplit(client, other) })
+            for other in Client.allCases where other != main {
+                rows.append(Self("与 \(other.label) 双拼", "rectangle.split.2x1") { model.applySplit(main, other) })
             }
             rows.append(Self("全部操作", "ellipsis.circle", divider: true, page: .home))
             return rows
         case .waiting(let client):
-            return model.threads.filter { $0.isActive && $0.waitingFor?.group == client.group }.map { item in
-                Self(item.subject, "bubble.left") { model.selectThread(item.id); model.onShowMainWindow?() }
+            return model.board.items.filter { $0.responsibility(client) != nil }.map { item in
+                Self(item.thread.subject, "bubble.left") { model.locateOnBoard(item.latest) }
             }
         case .split:
             return [

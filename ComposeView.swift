@@ -60,8 +60,8 @@ struct ComposeView: View {
         switch draft {
         case .workflow(let tpl, let parent):
             _template = State(initialValue: tpl)
-            _from = State(initialValue: parent?.from ?? tpl.defaultFrom)
-            _to = State(initialValue: parent?.to ?? tpl.defaultTo)
+            _from = State(initialValue: parent?.from ?? tpl.defaultFrom.dockClient)
+            _to = State(initialValue: parent?.to ?? tpl.defaultTo.dockClient)
             _workspacePath = State(initialValue: parent?.workspacePath ?? "")
             _launchSplitAfterSave = State(initialValue: false)
             _text = State(initialValue: tpl.bodySkeleton)
@@ -76,7 +76,7 @@ struct ComposeView: View {
         case .exchange(let thread):
             _template = State(initialValue: .custom)
             let primary = SessionTimeline.mainClient(of: thread)
-            let receiver = thread.currentStage?.client ?? (primary == .codex ? .antigravity : .codex)
+            let receiver = thread.currentStage?.client ?? (primary == .codex ? GoogleRoute.saved().client : .codex)
             _from = State(initialValue: primary == receiver ? thread.latest.from : primary)
             _to = State(initialValue: receiver)
             _subject = State(initialValue: thread.subject)
@@ -103,7 +103,7 @@ struct ComposeView: View {
 
     private var validationMessage: String? {
         if replyThread == nil && from == to { return "请选择不同的发起方和接收方。" }
-        if replyThread == nil, let first = template.makeSteps().first, first.client != to {
+        if replyThread == nil, let first = template.interactiveSteps.first, first.client != to {
             return "这个模板的第一位是 \(first.client.label)。要自定义接收方，请选择自由交接。"
         }
         if replyThread == nil && (trimmedSubject.count > 160 || trimmedSubject.utf8.count > 1024) { return "标题最多 160 个字符。" }
@@ -194,7 +194,7 @@ struct ComposeView: View {
                                 .workstationFont(11.5, weight: .semibold)
                                 .foregroundStyle(active ? colors.accent : colors.ink)
                                 .lineLimit(1)
-                            Text(item.subtitle)
+                            Text(item.interactiveSubtitle)
                                 .workstationFont(10)
                                 .foregroundStyle(colors.muted)
                                 .lineLimit(2)
@@ -212,7 +212,7 @@ struct ComposeView: View {
                 }
             }
 
-            let steps = template.makeSteps()
+            let steps = template.interactiveSteps
             if !steps.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -431,8 +431,8 @@ struct ComposeView: View {
     private func applyTemplate(_ newTemplate: WorkflowTemplate) {
         let oldSkeleton = template.bodySkeleton
         template = newTemplate
-        from = newTemplate.defaultFrom
-        to = newTemplate.defaultTo
+        from = newTemplate.defaultFrom.dockClient
+        to = newTemplate.defaultTo.dockClient
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text == oldSkeleton {
             text = newTemplate.bodySkeleton
         }

@@ -6,6 +6,9 @@ import SwiftUI
 enum WorkstationSheet: Identifiable {
     case compose(Composer)
     case relay(ConversationThread?)
+    case excerpts([RelayExcerpt])
+    case comparison(BoardTarget)
+    case gemini(GeminiTurn)
     case settings
 
     var id: String {
@@ -13,6 +16,9 @@ enum WorkstationSheet: Identifiable {
         case .compose(let draft): "compose-\(draft.id)"
         case .relay(let thread): "relay-\(thread?.id.uuidString ?? "new")"
         case .settings: "settings"
+        case .excerpts: "relay-excerpts"
+        case .gemini(let turn): "gemini-\(turn.id)"
+        case .comparison(let target): "review-\(target.packetID)"
         }
     }
 }
@@ -36,9 +42,18 @@ final class WorkstationModel: ObservableObject {
     let themeStore = WorkstationThemeStore()
     let codexRunner = CodexRunner()
     let team: TeamRelay
+    let quotaMonitor = QuotaMonitor()
 
     @Published var threads: [ConversationThread] = [] {
-        didSet { if !isReadOnly { rebuildWorkspace() } }
+        didSet {
+            board = RelayBoard(threads)
+            if !excerptIDs.isEmpty {
+                let packets = Set(threads.flatMap { $0.messages.map(\.id) })
+                let kept = excerptIDs.filter(packets.contains)
+                if kept != excerptIDs { excerptIDs = kept }
+            }
+            if !isReadOnly { rebuildWorkspace() }
+        }
     }
     @Published var selectedThreadID: UUID? {
         didSet { if oldValue != selectedThreadID { rebuildTimeline() } }
@@ -62,6 +77,105 @@ final class WorkstationModel: ObservableObject {
 
     private func rebuildTimeline() {
         timeline = selectedThreadID.flatMap { tree.byID[$0] }.map { SessionTimeline(root: $0, tree: tree) }
+    }
+
+    private(set) var board = RelayBoard([])
+    @Published private(set) var excerptIDs: [UUID] = []
+    // Only the bundled tour is mirrored on the HUD. Files opened for private
+    // inspection do not become part of the live board or its activity totals.
+    var showingTour: Bool { isReadOnly && preview?.source == nil }
+    var displayedBoard: RelayBoard { showingTour ? RelayBoard(workspaceThreads) : board }
+    var onShowBoard: ((Client?) -> Void)?
+    var onShowTour: (() -> Void)?
+    var onBoardHover: ((Client?, Bool) -> Void)?
+    var onBoardUpdate: (([BoardNotice]) -> Void)?
+    var onDismissBoard: (() -> Void)?
+
+    func locateOnBoard(_ target: BoardTarget, tour: Bool = false) {
+        guard sheet == nil else { return }
+        let pool = tour ? workspaceThreads : threads
+        guard (!tour || showingTour), let thread = pool.first(where: { $0.id == target.threadID }),
+              thread.messages.contains(where: { $0.id == target.packetID }) else {
+            report("原消息已不可用。", isError: true)
+            return
+        }
+        onDismissBoard?()
+        openingFile?.cancel()
+        if isReadOnly && !tour { toggleExample() }
+        selectThread(thread.id)
+        navigation.tab = .timeline
+        navigation.showInspector = !navigation.panelVisible
+        onShowMainWindow?()
+        navigation.locate(target.packetID, from: .original)
+    }
+
+    func openGemini(_ turn: GeminiTurn) {
+        guard sheet == nil, team.desktopTurns[turn.threadID]?.id == turn.id else { return }
+        onDismissBoard?()
+        if isReadOnly { toggleExample() }
+        selectThread(turn.threadID)
+        onShowMainWindow?()
+        sheet = .gemini(turn)
+    }
+
+    func compareReviews(_ target: BoardTarget) {
+        guard sheet == nil, ReviewPair(target, tree: tree) != nil else { return }
+        onDismissBoard?()
+        if isReadOnly { selectedThreadID = target.threadID }
+        else { selectThread(target.threadID) }
+        onShowMainWindow?()
+        sheet = .comparison(target)
+    }
+
+    private var allowsExcerpts: Bool {
+        if isReadOnly { return false }
+        if case .comparison = sheet { return true }
+        return sheet == nil
+    }
+
+    func toggleExcerpt(_ id: UUID) {
+        guard allowsExcerpts else { return }
+        if let index = excerptIDs.firstIndex(of: id) { excerptIDs.remove(at: index); return }
+        guard excerptIDs.count < RelayExcerpt.limit else {
+            report("最多选 \(RelayExcerpt.limit) 条，先在摘录交接中整理。", isError: true)
+            return
+        }
+        guard threads.contains(where: { $0.messages.contains(where: { $0.id == id }) }) else { return }
+        excerptIDs.append(id)
+    }
+
+    func clearExcerpts() { excerptIDs = [] }
+
+    func reviewExcerpts() {
+        guard allowsExcerpts, !excerptIDs.isEmpty else { return }
+        let selection = excerptIDs.compactMap { id -> RelayExcerpt? in
+            guard let owner = threads.first(where: { $0.messages.contains(where: { $0.id == id }) }),
+                  let packet = owner.messages.first(where: { $0.id == id }) else { return nil }
+            let parent = tree.parent[owner.id].flatMap { tree.byID[$0] }
+            let plan = parent?.root.relay?.plan ?? owner.root.relay?.plan
+            return RelayExcerpt(packet, plan: plan)
+        }
+        guard selection.count == excerptIDs.count else { return }
+        onDismissBoard?()
+        onShowMainWindow?()
+        sheet = .excerpts(selection)
+    }
+
+    func startExcerpts(_ draft: RelayDraft) throws {
+        guard !isReadOnly, case .excerpts(let clips) = sheet,
+              !clips.isEmpty, clips.map(\.id) == excerptIDs else {
+            throw BridgeError("摘录来源已变化，请返回重新选择。")
+        }
+        // Revalidate from disk. A watcher may still be coalescing a deletion.
+        let packets = try store.threads(includeArchived: true).flatMap(\.messages)
+        guard clips.allSatisfy({ quote in packets.contains { $0.id == quote.id && $0.body == quote.text } }) else {
+            throw BridgeError("摘录原文已变化，请返回重新选择。")
+        }
+        let savedText = launchText, savedLead = launchLead
+        try startRelay(draft, existing: nil)
+        launchText = savedText
+        launchLead = savedLead
+        clearExcerpts()
     }
 
     @Published var latestArrival: Packet?
@@ -88,7 +202,9 @@ final class WorkstationModel: ObservableObject {
     @Published var feedback: (message: String, isError: Bool)?
     @Published var stageBanner: String?
     @Published var showRawMarkdown = false
-    @Published var sheet: WorkstationSheet?
+    @Published var sheet: WorkstationSheet? {
+        didSet { if sheet != nil { onDismissBoard?() } }
+    }
     @Published var isStageBarVisible = true
     @Published var isMainWindowVisible = true
     @Published var stageBarEdge: StageBarEdge = StageBarEdge.saved() {
@@ -119,6 +235,7 @@ final class WorkstationModel: ObservableObject {
 
     private var watcher: MailboxWatcher?
     private var knownPacketIDs: Set<UUID> = []
+    private var hasBaseline = false
     private var bannerClearTask: Task<Void, Never>?
 
     init(store: BridgeStore, transport: any AgentTransport = NativeAgentTransport()) {
@@ -129,7 +246,7 @@ final class WorkstationModel: ObservableObject {
             guard let self else { return }
             if self.selectedThreadID == id { self.report(info, isError: failed) }
             self.showBanner(info)
-            if !failed { NSSound(named: .init("Glass"))?.play() }
+            if !failed && BoardPreferences.enabled(BoardPreferences.sound) { NSSound(named: .init("Glass"))?.play() }
         }
     }
 
@@ -191,6 +308,7 @@ final class WorkstationModel: ObservableObject {
     }
 
     func toggleExample() {
+        onDismissBoard?()
         openingFile?.cancel()
         if isReadOnly {
             preview = nil
@@ -211,6 +329,7 @@ final class WorkstationModel: ObservableObject {
     }
 
     func present(_ source: SessionPreview) {
+        onDismissBoard?()
         if !isReadOnly { savedSelection = (selectedThreadID, statusScope, clientFilter, searchQuery) }
         preview = source
         searchQuery = ""
@@ -258,20 +377,13 @@ final class WorkstationModel: ObservableObject {
         return threads.first { $0.isActive && $0.root.relay == nil }
     }
 
-    var totalPendingCount: Int {
-        threads.count { $0.isActive }
-    }
-
-    func waitingCount(for client: Client) -> Int {
-        threads.count { $0.isActive && $0.waitingFor == client }
-    }
-
     func refresh(initial: Bool = false, fromWatcher: Bool = false, reportSuccess: Bool = false) {
         do {
             let loaded = try store.threads(includeArchived: true)
             let newIDs = Set(loaded.flatMap { $0.messages.map(\.id) })
 
-            if !initial {
+            let baseline = initial || !hasBaseline
+            if !baseline {
                 let added = newIDs.subtracting(knownPacketIDs)
                 if !added.isEmpty,
                    let newest = loaded.flatMap(\.messages)
@@ -282,17 +394,21 @@ final class WorkstationModel: ObservableObject {
                         latestArrival = newest
                         onNewPacket?(newest)
                     }
-                    if fromWatcher {
+                    if fromWatcher && newest.author != .user && newest.relayRecord == nil && newest.templateId != "relay_review" {
                         showBanner("收到 \(newest.senderLabel) → \(newest.recipientLabel)：\(newest.subject)")
-                        NSSound(named: .init("Glass"))?.play()
+                        if BoardPreferences.enabled(BoardPreferences.sound) { NSSound(named: .init("Glass"))?.play() }
                     }
                 }
             }
 
-            knownPacketIDs = newIDs
+            let oldBoard = board
             threads = loaded
+            let changes = baseline ? [] : BoardNotice.changes(previous: oldBoard, next: board, known: knownPacketIDs)
+            knownPacketIDs = newIDs
+            hasBaseline = true
+            onBoardUpdate?(changes)
             stageManager.refreshStatus()
-            onUpdateBadge?(totalPendingCount)
+            onUpdateBadge?(board.pending)
 
             if selectedThread == nil {
                 selectedThreadID = filteredThreads.first?.id
@@ -310,7 +426,7 @@ final class WorkstationModel: ObservableObject {
         let saved: Packet
         switch draft {
         case .workflow(_, let parent):
-            let steps = payload.template.makeSteps()
+            let steps = payload.template.interactiveSteps
             saved = try store.send(
                 from: payload.from, to: payload.to, subject: payload.subject, body: payload.body,
                 workspacePath: payload.workspacePath,
@@ -410,7 +526,7 @@ final class WorkstationModel: ObservableObject {
                     self.report("Codex 已完成，回执已写入会话。")
                 }
                 self.showBanner("⚡ Codex 已完成并写入回执：\(thread.subject)")
-                NSSound(named: .init("Glass"))?.play()
+                if BoardPreferences.enabled(BoardPreferences.sound) { NSSound(named: .init("Glass"))?.play() }
             case .failure(let error):
                 if error is CancellationError {
                     self.report("已停止 Codex，未写入回执。")
@@ -482,6 +598,10 @@ final class WorkstationModel: ObservableObject {
     }
 
     func focusTab(_ client: Client) {
+        if client == .gemini, case .gemini = sheet {
+            if let url = Client.gemini.resolvedAppURL() { NSWorkspace.shared.open(url) }
+            return
+        }
         onHideMainWindow?()
         if autoHideDock { onHideTransientDock?() }
         stageManager.focusSingle(client, edge: stageBarEdge, on: activeScreen, reserveBar: reservesDesktop, afterPlace: { [weak self] in
@@ -551,6 +671,9 @@ final class WorkstationModel: ObservableObject {
     func startRelay(_ draft: RelayDraft, existing: ConversationThread?) throws {
         guard !isReadOnly else { throw BridgeError("只读预览不能发起任务。") }
         let plan = draft.plan
+        guard GoogleRoute.saved() != .desktop || !plan.requiresAntigravity else {
+            throw BridgeError("当前使用独立 Gemini。原分工需要反重力，请从摘录交接发起新任务，或在设置中切换运行端。")
+        }
         let path = draft.workspace ?? existing?.workspacePath
         try plan.validate(workspace: path)
         if plan.includeFiles { _ = try TeamRelay.materials(plan: plan) }
@@ -590,6 +713,10 @@ final class WorkstationModel: ObservableObject {
 
     func resumeRelay(_ thread: ConversationThread) {
         guard !isReadOnly, let saved = thread.root.relay else { return }
+        guard GoogleRoute.saved() != .desktop || !saved.plan.requiresAntigravity else {
+            report("此任务原来使用反重力。请点「重新分工」选用独立 Gemini，或在设置中切回反重力。", isError: true)
+            return
+        }
         do {
             try team.start(thread: thread, plan: saved.plan, resume: true)
             feedback = nil
@@ -763,7 +890,7 @@ struct StageBarView: View {
             splitOverflowMenu(width: tool, height: tool, iconSize: 14, wideLabel: nil)
             if more {
                 dockAction("rectangle.split.2x1", "双拼", width: 66, height: tool, expanded: true) {
-                    model.applySplit(.codex, .antigravity)
+                    model.applySplit(.codex, GoogleRoute.saved().client)
                 }
             }
             Spacer(minLength: 0)
@@ -814,7 +941,7 @@ struct StageBarView: View {
             dockAction("plus", "自动协作", width: inner, height: utility, expanded: wide, primary: true) { model.openRelay() }
             splitOverflowMenu(width: inner, height: utility, iconSize: 14, wideLabel: wide ? "窗口分屏" : nil)
             if tall {
-                dockAction("rectangle.split.2x1", "双拼", width: inner, height: utility, expanded: wide) { model.applySplit(.codex, .antigravity) }
+                dockAction("rectangle.split.2x1", "双拼", width: inner, height: utility, expanded: wide) { model.applySplit(.codex, GoogleRoute.saved().client) }
                 dockAction("macwindow.on.rectangle", "时间线", width: inner, height: utility, expanded: wide) { model.onToggleTimelinePanel?() }
             }
             if roomy, let waiting = model.activePendingThread {
@@ -840,24 +967,22 @@ struct StageBarView: View {
                 .background(model.isMainWindowVisible ? palette.hover : .clear, in: RoundedRectangle(cornerRadius: 9))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help("展开或收起工作台，右键查看更多操作")
+        .buttonStyle(.plain).onHover { model.onBoardHover?(nil, $0) }
+        .accessibilityLabel("展开或收起工作台，悬停查看全员接力")
     }
 
     private func clientTab(_ client: Client, width: CGFloat, height: CGFloat, labels: Bool, stacked: Bool) -> some View {
         let active = stage.activeLayout?.involvedClients.contains { $0.group == client } == true
-        let jobs = model.threads.filter { $0.isActive && $0.waitingFor?.group == client }
+        let phase = model.board.badge(for: client)
         let running = stage.runningClients.contains { $0.group == client }
         let over = hoveredClient == client
         let size = min(stacked ? 38 : 32, width - 6, height - (labels && stacked ? 19 : 6))
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 6))
-        return Button { model.focusTab(client) } label: {
+        return Button { model.focusTab(client.dockClient) } label: {
             layout {
                 AgentAvatar(client: client, diameter: size, active: active || over)
                     .overlay(alignment: .topTrailing) {
-                        if running || !jobs.isEmpty {
-                            Circle().fill(jobs.isEmpty ? palette.success : palette.accent)
-                                .frame(width: 7, height: 7).overlay(Circle().stroke(palette.sidebar, lineWidth: 1.1))
-                        }
+                        AgentStatusMark(phase: phase, running: running).scaleEffect(min(1, size / 33)).offset(x: 3, y: -2)
                     }
                 if labels {
                     Text(client.groupShortName).font(.system(size: stacked ? 10 : 11.5, weight: active ? .semibold : .medium))
@@ -874,9 +999,9 @@ struct StageBarView: View {
         .buttonStyle(.plain)
         .onHover { inside in
             if inside { hoveredClient = client } else if hoveredClient == client { hoveredClient = nil }
+            model.onBoardHover?(client, inside)
         }
-        .help("\(client.groupName) · \(jobs.count) 个待办，右键展开")
-        .accessibilityLabel(client.groupName)
+        .accessibilityLabel("\(client.groupName) · \(phase?.label ?? "暂无待办")")
     }
 
     private func dockAction(_ icon: String, _ name: String, width: CGFloat, height: CGFloat, expanded: Bool,
@@ -1457,6 +1582,17 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     let model: WorkstationModel
     var mainWindow: NSWindow!
     var stageBarPanel: StageBarPanel!
+    private lazy var relayBoard = BoardController(model: model, anchor: { [weak self] in
+        guard let self else { return nil }
+        let dock = self.expanded && self.stageBarPanel.isVisible ? self.stageBarPanel.frame : nil
+        let pointed = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+        guard let screen = (dock == nil ? pointed : self.stageBarPanel.screen) ?? self.currentTargetScreen else { return nil }
+        return BoardAnchor(edge: self.model.stageBarEdge, screen: screen.visibleFrame, dock: dock)
+    }, blocked: { [weak self] in
+        guard let self else { return true }
+        return self.menuTrackingDepth > 0 || self.draggingEdge || self.actionPanel?.isVisible == true ||
+            self.dockSizeHudPanel?.isVisible == true
+    })
     private var timelinePanel: StageBarPanel?
     private var actionPanel: StageBarPanel?
     private var actionPage: DockPage?
@@ -1516,6 +1652,19 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         }
         model.onToggleTimelinePanel = { [weak self] in self?.toggleTimelinePanel() }
         model.onNewPacket = { [weak self] message in self?.animateLetter(message) }
+        model.onBoardHover = { [weak self] client, inside in self?.relayBoard.hover(client, inside: inside) }
+        model.onShowBoard = { [weak self] client in
+            guard let self else { return }
+            self.dismissActions()
+            self.dockSizeHudPanel?.orderOut(nil)
+            self.relayBoard.show(client, manual: true)
+        }
+        model.onShowTour = { [weak self] in self?.relayBoard.showTour() }
+        model.onDismissBoard = { [weak self] in self?.relayBoard.dismiss() }
+        model.onBoardUpdate = { [weak self] changes in
+            guard let self else { return }
+            self.relayBoard.update(changes, reading: self.mainWindow.isKeyWindow ? self.model.selectedThreadID : nil)
+        }
         model.onUpdateBadge = { [weak self] count in self?.updateStatusItemTitle(count: count) }
         model.activeScreenProvider = { [weak self] in self?.currentTargetScreen }
 
@@ -1538,6 +1687,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     @objc private func handleScreenParametersChanged() {
+        relayBoard.dismiss()
         dismissActions()
         revealScreen = nil
         let screen = currentTargetScreen
@@ -1625,6 +1775,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
             self.edgeSnapTask?.cancel()
             self.transition += 1
             self.dismissActions()
+            self.relayBoard.dismiss()
             self.draggingEdge = true
             self.isProgrammaticBarMove = true
         }
@@ -1672,6 +1823,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     private func presentActions(_ page: DockPage) {
+        relayBoard.dismiss()
         guard let screen = stageBarPanel.screen ?? currentTargetScreen else { return }
         if !model.isStageBarVisible { toggleStageBar() }
         if !expanded { setExpanded(true, animated: false) }
@@ -1743,6 +1895,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     private func animateLetter(_ packet: Packet) {
         guard model.compactDock, model.isStageBarVisible, expanded, stageBarPanel.isVisible,
+              !relayBoard.isVisible, !relayBoard.hasNotice,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               UserDefaults.standard.object(forKey: "workstation.hud.letters") as? Bool != false else { return }
         arrivalDismissTask?.cancel()
@@ -1829,6 +1982,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     private func toggleDockSizeHud() {
+        relayBoard.dismiss()
         if model.compactDock { model.openSettings(); return }
         if let hud = dockSizeHudPanel, hud.isVisible {
             hud.orderOut(nil)
@@ -1921,6 +2075,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     func applyLiveDockGeometry() {
+        relayBoard.dismiss()
         guard model.isStageBarVisible else { return }
         if model.autoHideDock && !expanded {
             setExpanded(true, animated: false)
@@ -1958,6 +2113,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         addItem(menu, "展开 / 隐藏工作台面板", #selector(toggleMainWindowAction), key: "\\")
         addItem(menu, "显示 / 收起悬浮切换栏", #selector(toggleStageBarAction), key: "")
         addItem(menu, "切换边缘自动隐藏 / 常驻", #selector(toggleAutoHide), key: "")
+        addItem(menu, "打开 / 收回接力看板", #selector(showRelayBoard), key: "")
         addItem(menu, "打开悬浮栏菜单", #selector(showDockActions), key: "")
         addItem(menu, "打开 / 收回独立时间线", #selector(toggleTimelineAction), key: "")
         addItem(menu, "切换头像胶囊 / 完整工具栏", #selector(toggleDockStyleAction), key: "")
@@ -1985,7 +2141,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         addItem(menu, "三端 1+2：Codex + AGY + Gemini", #selector(splitThreeAGYGem), key: "")
         menu.addItem(.separator())
         addItem(menu, "新建协作 / Workflow…", #selector(newWorkflowAction), key: "n")
-        addItem(menu, "新建自动协作…", #selector(newRelayAction), key: "")
+        addItem(menu, "新建协作…", #selector(newRelayAction), key: "")
         addItem(menu, "设置与配色…", #selector(showSettingsAction), key: ",")
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出无语工作站", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -2010,6 +2166,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     @objc private func toggleAutoHide() { model.autoHideDock.toggle() }
 
     private func configureReveal() {
+        relayBoard.dismiss()
         edgeTimer?.invalidate()
         edgeTimer = nil
         reveal = DockReveal()
@@ -2033,7 +2190,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     @objc private func checkEdge() {
         guard model.autoHideDock, model.isStageBarVisible, !draggingEdge, !isProgrammaticBarMove,
-              actionPanel?.isVisible != true else { return }
+              actionPanel?.isVisible != true, !(expanded && relayBoard.isVisible && !relayBoard.compact) else { return }
         let point = NSEvent.mouseLocation
         let screen = expanded ? currentTargetScreen : (NSScreen.screens.first { $0.frame.contains(point) } ?? currentTargetScreen)
         guard let screen else { return }
@@ -2054,6 +2211,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     private func setExpanded(_ show: Bool, animated: Bool = true) {
         if show && !model.isStageBarVisible { return }
+        if show || relayBoard.pinned { relayBoard.clearNotice() } else { relayBoard.dismiss() }
         transition += 1
         let serial = transition
         isProgrammaticBarMove = true
@@ -2087,6 +2245,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
             self.stageBarPanel.setFrame(target, display: show)
             self.stageBarPanel.alphaValue = 1
             self.isProgrammaticBarMove = false
+            self.relayBoard.reposition()
         }
         guard animate else { finish(); return }
         NSAnimationContext.runAnimationGroup { ctx in
@@ -2100,6 +2259,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     func animateStageBar(to edge: StageBarEdge, announce: Bool = true) {
+        relayBoard.dismiss()
         guard model.isStageBarVisible, !draggingEdge else { return }
         dismissActions()
         if !model.autoHideDock || expanded || announce {
@@ -2192,6 +2352,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
     }
 
     func toggleMainWindow() {
+        relayBoard.dismiss()
         if mainWindow.isVisible && model.isMainWindowVisible { hideMainWindow() } else { showMainWindow() }
     }
 
@@ -2212,6 +2373,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     func windowDidMove(_ notification: Notification) {
         guard let win = notification.object as? NSWindow, win == stageBarPanel, !isProgrammaticBarMove else { return }
+        relayBoard.dismiss()
         edgeSnapTask?.cancel()
         edgeSnapTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(260))
@@ -2263,6 +2425,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
 
     @objc func toggleMainWindowAction() { toggleMainWindow() }
     @objc func showDockActions() { presentActions(.home) }
+    @objc func showRelayBoard() { model.onShowBoard?(nil) }
     @objc func toggleStageBarAction() { toggleStageBar() }
     @objc func toggleDockSizeHudAction() { toggleDockSizeHud() }
     @objc func toggleTimelineAction() { toggleTimelinePanel() }
@@ -2319,7 +2482,11 @@ private func makeBridgeMenu(coordinator: WorkstationCoordinator) -> NSMenu {
     actionPalette.keyEquivalentModifierMask = [.command, .option, .shift]
     actionPalette.target = coordinator
     stageMenu.addItem(actionPalette)
-    let relay = NSMenuItem(title: "新建自动协作…", action: #selector(WorkstationCoordinator.newRelayAction), keyEquivalent: "n")
+    let board = NSMenuItem(title: "打开 / 收回接力看板", action: #selector(WorkstationCoordinator.showRelayBoard), keyEquivalent: "b")
+    board.keyEquivalentModifierMask = [.command, .option]
+    board.target = coordinator
+    stageMenu.addItem(board)
+    let relay = NSMenuItem(title: "新建协作…", action: #selector(WorkstationCoordinator.newRelayAction), keyEquivalent: "n")
     relay.keyEquivalentModifierMask = [.command, .shift]
     relay.target = coordinator
     stageMenu.addItem(relay)

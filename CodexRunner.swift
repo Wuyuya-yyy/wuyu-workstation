@@ -190,6 +190,7 @@ final class CodexRunner: ObservableObject {
                         if let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                            let type = json["type"] as? String {
                             if type == "turn.failed" { turnFailed = true }
+                            if type == "turn.completed" { runSummary.codexUsage(json["usage"]) }
                             if type == "turn.started" && !acknowledged && thread.latest.to == .codex {
                                 acknowledged = true
                                 _ = try? store.recordDelivery(thread.latest.id, state: .delivered, detail: "本地 Codex 已接收任务。")

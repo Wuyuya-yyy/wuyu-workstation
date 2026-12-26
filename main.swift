@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 private let usage = """
-无语工作站 3.1.2 · 会话时间线与共享黑板
+无语工作站 3.2.0 · 接力看板、摘录交接与共享黑板
 
 用法：bridge [--store 目录] 命令
   mcp                              以标准 stdio 模式启动本地 MCP Server

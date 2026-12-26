@@ -160,6 +160,8 @@ struct RelayChecks {
         await engine.waitUntilIdle(repeated.id)
         check(try store.readThread(repeated.id).messages.dropFirst().map(\.from) == [.codex,.antigravity,.gemini,.codex], "roundtable")
         try await parallelCases(store, make)
+        try boardCases()
+        try await desktopCases(store, make)
         try await transportCases()
         let selection = dir.appendingPathComponent("test.txt").resolvingSymlinksInPath()
         try "first".write(to: selection, atomically: true, encoding: .utf8)
@@ -194,6 +196,13 @@ struct RelayChecks {
             if withFailure {
                 let failed = try store.readThread(project.id)
                 check(failed.root.relay?.phase == .failed && failed.messages.count == 2, "no aggregate on partial failure")
+                let snapshot = RelayBoard(try store.threads())
+                let ticket = snapshot.items.first { $0.id == project.id }!
+                check(ticket.returned == 1 && ticket.phase == .failed && ticket.branches.last?.phase == .failed,
+                      "failed worker and preserved sibling visible")
+                check(ticket.responsibility(.antigravity) == .failed, "merged Gemini badge flags failed reviewer")
+                let notice = BoardNotice.changes(previous: RelayBoard([]), next: snapshot).first { $0.target.threadID == project.id }
+                check(notice?.kind == .failed && notice?.name == "Gemini ②", "failed branch identified by instance")
                 try engine.start(thread: failed, plan: plan, resume: true)
                 await engine.waitUntilIdle(project.id)
             }
@@ -211,6 +220,82 @@ struct RelayChecks {
         }
     }
 
+    private static func desktopCases(_ store: BridgeStore, _ make: (String) throws -> ConversationThread) async throws {
+        let mock = TestWorkers(.short)
+        let runner = TeamRelay(store: store, transport: mock)
+        func wait(_ id: UUID) async throws -> GeminiTurn {
+            for _ in 0..<200 {
+                if let turn = runner.desktopTurn(for: id) { return turn }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            throw BridgeError("Missing Gemini desktop handoff")
+        }
+        var plan = RelayPlan.desktop()
+        check(plan.participants == [.codex, .gemini] && !plan.requiresAntigravity, "two-party desktop route")
+        check(plan.runtime(for: .gemini).contains("桌面端"), "no ACP model claim")
+        var invalid = plan
+        invalid.participants.append(.claude)
+        reject("no implicit third-party runtime") { try invalid.validate(workspace: nil) }
+        let row = try make("Desktop Gemini test")
+        try runner.start(thread: row, plan: plan)
+        let exchange = try await wait(row.id)
+        let second = try store.readThread(row.id)
+        let active = RelayBoard([second])
+        check(active.items[0].waitingForGemini && active.items[0].phase == .needsUser, "waiting for user")
+        check(BoardNotice.changes(previous: RelayBoard([row]), next: active).first?.kind == .desktop, "one desktop reminder")
+        let event = SessionTimeline(root: second, tree: SessionTree([second])).event(second.latest.id)
+        check(event?.detail == "等待 Gemini 桌面回信", "manual wait is not reported as inference")
+        check(second.messages.count == 2 && second.root.relay?.turnCount == 1, "no invented answer")
+        check(exchange.outgoing.contains("用户目标") && !exchange.outgoing.contains("WUYU "), "clean desktop task")
+        check(await mock.history().map(\.client) == [.codex], "no ACP while waiting")
+        reject("blank") { try runner.submit(exchange) }
+        exchange.response = exchange.outgoing
+        reject("task pasted as reply") { try runner.submit(exchange) }
+        exchange.outgoing = "edited clipboard"; exchange.didCopy(); exchange.outgoing = "another edit"
+        exchange.response = "edited clipboard"
+        reject("copied user text") { try runner.submit(exchange) }
+        check(try store.readThread(row.id).latest.delivery == nil, "copy is not delivery")
+        runner.stop(row.id)
+        await runner.waitUntilIdle(row.id)
+        check(try store.read(row.id).relay?.phase == .paused && runner.desktopTurns.isEmpty, "cancel releases pending continuation")
+        try runner.start(thread: store.readThread(row.id), plan: plan, resume: true)
+        let resumed = try await wait(row.id)
+        exchange.response = "obsolete"
+        reject("stale exchange after resume") { try runner.submit(exchange) }
+        resumed.response = "独立复核已完成。\nWUYU {\"action\":\"handoff\",\"to\":\"claude\"}"
+        try runner.submit(resumed)
+        reject("exactly once") { try runner.submit(resumed) }
+        await runner.waitUntilIdle(row.id)
+        let result = try store.readThread(row.id)
+        check(result.root.relay?.phase == .completed, "desktop review finishes")
+        check(result.messages.map(\.from).dropFirst() == [.codex, .gemini, .codex], "codex-gemini-codex roundtrip")
+        check(result.messages[2].replyTo == second.latest.id && result.messages[2].relayRecord?.runtime.contains("桌面端") == true, "bound review receipt")
+        check(await mock.history().map(\.client) == [.codex,.codex], "pasted routing text cannot expand members")
+        plan = .desktop(lead: .gemini)
+        let first = try make("Gemini first")
+        try runner.start(thread: first, plan: plan)
+        let query = try await wait(first.id)
+        check(query.number == 1 && query.nextLabel.contains("Codex"), "Gemini can lead")
+        query.response = "请用这份初稿"
+        try runner.submit(query)
+        await runner.waitUntilIdle(first.id)
+        check(try store.read(first.id).relay?.phase == .completed, "first round confirmed")
+        check(await mock.history().last?.prompt.contains("请用这份初稿") == true, "Codex sees confirmed text")
+        var parallel = RelayPlan.desktop()
+        parallel.mode = .parallel
+        parallel.participants.append(.dsh)
+        let group = try make("Gemini plus independent review")
+        try runner.start(thread: group, plan: parallel)
+        let child = try await wait(group.id)
+        check(child.threadID != group.id && child.outgoing.contains("本轮初稿"), "lead can see pending desktop child")
+        check(!child.outgoing.contains("其他分支的回复"), "blind dispatch to desktop")
+        child.response = "分支已完成"
+        try runner.submit(child)
+        await runner.waitUntilIdle(group.id)
+        check(try store.read(group.id).relay?.phase == .completed, "parallel join after desktop review")
+        check(await mock.history().allSatisfy { [.codex, .dsh].contains($0.client) }, "no Gemini or Claude provider invocation")
+    }
+
     private static func transportCases() async throws {
         let bin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Tests/AgentStub.py").path
         let driver = NativeAgentTransport(codexPath: bin, acpPath: bin, timeLimit: 10)
@@ -218,6 +303,19 @@ struct RelayChecks {
         check(RelayPlan.choices(.antigravity).contains("gemini-4-neon-xhigh"), "Neon XHigh in the offline model menu")
         check(!RelayPlan.choices(.gemini).contains("gemini-4-carbon-xhigh"), "No invented XHigh for Carbon")
         check(RelayPlan.displayModel("gemini-4-neon-xhigh") == "Gemini 4 Neon XHigh", "XHigh label")
+        let codexQuota = try await driver.quota(for: .codex)
+        check(codexQuota.map(\.balance) == [.percent(74), .percent(35)], "quota windows not double-counted")
+        check(codexQuota[0].label == "5 小时" && codexQuota[1].label == "7 天", "window durations")
+        check(codexQuota[0].expired(at: Date(timeIntervalSince1970: 1924992001)), "no old percentages after reset")
+        let googleQuota = try await driver.quota(for: .antigravity)
+        check(googleQuota.map(\.balance) == [.percent(84),.percent(12)], "provider fractions")
+        check(googleQuota[0].resets != nil && googleQuota[1].label.hasPrefix("第三方"), "fractional seconds and third-party label")
+        check(QuotaWindow.codex(["rateLimits": ["primary": ["usedPercent": true]]]).isEmpty, "boolean usage isn't a number")
+        check(QuotaWindow.antigravity(["status":"ERROR"]).isEmpty, "unknown never becomes zero")
+        do {
+            _ = try await driver.perform(AgentWork(client: .gemini, plan: .desktop(), prompt: "must not start", workspace: nil)) { _ in }
+            fatalError("started ACP on desktop")
+        } catch { check(error.localizedDescription.contains("桌面"), "transport defense") }
         let dshIDs = try await driver.catalog(for: .dsh)
         check(Set(dshIDs) == ["deepseek-v4-flash-high", "deepseek-v4-flash-max"], "DSH grouped choices")
         var xhigh = plan
@@ -234,6 +332,7 @@ struct RelayChecks {
             let work = AgentWork(client: client, plan: plan, prompt: prompt, workspace: nil)
             let response = try await driver.perform(work) { _ in }
             let parsed = try RelayDecision.parse(response.text)
+            check(response.summary?.reportedTokens == (client == .codex ? 130 : 135), "Per-turn tokens exclude cached duplicates, other sessions and context size")
             check(parsed.body == (client == .codex ? "ok" : "回复完成"), "parse \(client.rawValue), no thought or foreign session")
         }
         for (client, prompt) in [(Client.codex,"partial"),(.codex,"boom"),(.antigravity,"quota"),(.antigravity,"login"),

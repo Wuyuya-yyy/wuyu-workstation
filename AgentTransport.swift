@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 struct AgentWork: Sendable {
-    enum Intent: Sendable { case turn, catalog, verifyConfiguration }
+    enum Intent: Sendable { case turn, catalog, verifyConfiguration, quota }
     let client: Client
     let plan: RelayPlan
     let prompt: String
@@ -14,6 +14,7 @@ struct AgentAnswer: Sendable {
     let text: String
     let runtime: String
     var summary: RunSummary? = nil
+    var limits: [QuotaWindow] = []
 }
 
 enum AgentProgress: Sendable {
@@ -41,6 +42,15 @@ struct NativeAgentTransport: AgentTransport {
         return values
     }
 
+    /// A manual, read-only check. This never passes an inference prompt to the CLI.
+    func quota(for provider: Client) async throws -> [QuotaWindow] {
+        guard provider == .codex || provider == .antigravity else { throw BridgeError("此运行端不提供独立额度查询。") }
+        var reader = self
+        reader.timeLimit = min(timeLimit ?? 16, 16)
+        let probe = AgentWork(client: provider, plan: RelayPlan(), prompt: "", workspace: nil, intent: .quota)
+        return try await reader.perform(probe) { _ in }.limits
+    }
+
     static func executable(_ client: Client) -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         if client == .dsh {
@@ -63,6 +73,9 @@ struct NativeAgentTransport: AgentTransport {
     }
 
     func perform(_ work: AgentWork, progress: @escaping @Sendable (AgentProgress) -> Void) async throws -> AgentAnswer {
+        if work.intent == .turn, work.plan.usesDesktop, [.gemini, .antigravity, .claude].contains(work.client) {
+            throw BridgeError("桌面模式只能通过 Gemini 交接卡确认，不会启动反重力。")
+        }
         let override = work.client == .codex ? codexPath : acpPath
         guard let binary = override ?? Self.executable(work.client) else {
             if work.client == .dsh { throw BridgeError("未找到 DeepSeek Harness，请检查 dsh 安装。") }
@@ -115,6 +128,9 @@ private final class AgentJob {
     var isDSH: Bool { work.client == .dsh }
     var endpoint: String { isDSH ? "DeepSeek Harness" : "Antigravity" }
     var listing: Bool { work.intent == .catalog && !isDSH }
+    var checkingQuota: Bool { work.intent == .quota }
+    var quotaData = Data()
+    var quotaWindows = [QuotaWindow]()
     var selectedBase = ""
     var effortKey: String { isDSH ? "reasoning_effort" : "thought_level" }
     let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("Wuyu-Turn-\(UUID())", isDirectory: true)
@@ -140,7 +156,10 @@ private final class AgentJob {
         process.standardOutput = output
         process.standardError = diagnostic
         process.environment = environment()
-        if listing {
+        if checkingQuota {
+            guard codex || work.client == .antigravity else { throw BridgeError("此运行端不支持额度查询。") }
+            process.arguments = codex ? ["app-server", "--listen", "stdio://"] : ["usage", "--json"]
+        } else if listing {
             process.arguments = ["models"]
         } else if codex {
             let access = work.plan.access
@@ -166,11 +185,13 @@ private final class AgentJob {
         catch { throw BridgeError("无法启动 \(work.client.label) · \(error.localizedDescription)") }
         defer { shutdown(exitSignal) }
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        if listing { send(Data(), closing: true) }
+        if checkingQuota && codex {
+            try request(10, "initialize", ["clientInfo": ["name": "wuyu_workstation", "title": "无语工作站", "version": "3.2.0"]])
+        } else if listing || checkingQuota { send(Data(), closing: true) }
         else if codex { send(Data(work.prompt.utf8), closing: true) }
         else {
-            try request(1, "initialize", ["protocolVersion": 1, "clientCapabilities": [String: Any](),
-                                          "clientInfo": ["name": "wuyu-workstation", "title": "无语工作站", "version": "3.1.0"]])
+            try request(1, "initialize", ["protocolVersion": 1, "clientCapabilities": ["tokenUsage": [String: Any]()],
+                                          "clientInfo": ["name": "wuyu-workstation", "title": "无语工作站", "version": "3.2.0"]])
         }
 
         let events = Int16(POLLIN | POLLHUP | POLLERR)
@@ -210,7 +231,7 @@ private final class AgentJob {
                     guard pending.count <= 16 * 1024 * 1024 else { throw BridgeError("运行端单条事件过大，已停止。") }
                 }
             }
-            if !codex && completed { break }
+            if (!codex || checkingQuota) && completed { break }
             if closed[0] && closed[1] {
                 if exitSignal.wait(timeout: .now() + .milliseconds(120)) == .success { exitReported = true; break }
             } else if ready == 0 && !process.isRunning {
@@ -219,9 +240,21 @@ private final class AgentJob {
         }
         if cancel.isSet { throw CancellationError() }
         if let lastFailure { throw BridgeError(lastFailure) }
+        if checkingQuota {
+            let diagnostic = String(decoding: diagnosticText, as: UTF8.self)
+            if !codex {
+                let obj = try? JSONSerialization.jsonObject(with: quotaData) as? [String: Any]
+                guard exitReported, process.terminationStatus == 0, let obj, (obj["status"] as? String)?.uppercased() != "ERROR" else {
+                    throw BridgeError(safeError(diagnostic + " " + String(decoding: quotaData.prefix(2_048), as: UTF8.self)))
+                }
+                quotaWindows = QuotaWindow.antigravity(obj)
+            } else if !completed { throw BridgeError(safeError(diagnostic)) }
+            guard !quotaWindows.isEmpty else { throw BridgeError("本次没有可显示的额度窗口。请在官方客户端查看。") }
+            return AgentAnswer(text: "", runtime: codex ? "Codex" : "Antigravity", limits: quotaWindows)
+        }
         if listing {
             guard exitReported, process.terminationStatus == 0, !response.isEmpty else {
-                throw BridgeError("无法查询 Antigravity 模型列表。")
+                throw BridgeError("无法查询 Antigravity 模型列表。\(safeError(String(decoding: diagnosticText, as: UTF8.self)))")
             }
         } else if codex {
             guard exitReported, process.terminationStatus == 0, completed else {
@@ -285,6 +318,28 @@ private final class AgentJob {
     }
 
     private func consume(_ data: Data, codex: Bool) throws {
+        if checkingQuota {
+            if !codex {
+                guard quotaData.count + data.count < 1_048_576 else { throw BridgeError("额度响应异常，已停止。") }
+                quotaData.append(data)
+                quotaData.append(10)
+                return
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["method"] == nil, let id = object["id"] as? Int, id == activeRequest else { return }
+            if let error = object["error"] as? [String: Any] {
+                throw BridgeError(safeError(error["message"] as? String ?? ""))
+            }
+            guard let result = object["result"] as? [String: Any] else { return }
+            if id == 10 {
+                try rpc(["method": "initialized", "params": [String: Any]()])
+                try request(11, "account/rateLimits/read", [:])
+            } else if id == 11 {
+                quotaWindows = QuotaWindow.codex(result)
+                completed = true
+            }
+            return
+        }
         if listing {
             let line = String(decoding: data, as: UTF8.self)
             if let head = line.split(whereSeparator: \.isWhitespace).first {
@@ -299,7 +354,9 @@ private final class AgentJob {
         if codex {
             switch message["type"] as? String {
             case "turn.started": accept()
-            case "turn.completed": completed = true
+            case "turn.completed":
+                summary.codexUsage(message["usage"])
+                completed = true
             case "turn.failed":
                 let message = (message["error"] as? [String: Any])?["message"] as? String ?? "本轮失败"
                 lastFailure = "Codex · \(safeError(message))"
@@ -330,6 +387,7 @@ private final class AgentJob {
             guard method == "session/update", activeRequest == 4, params["sessionId"] as? String == acpSession,
                   let update = params["update"] as? [String: Any] else { return }
             switch update["sessionUpdate"] as? String {
+            case "token_usage": summary.acpUsage(update["usage"])
             case "agent_message_chunk":
                 accept()
                 if let content = update["content"] as? [String: Any], content["type"] as? String == "text",
@@ -423,6 +481,9 @@ private final class AgentJob {
         let text = raw.lowercased()
         if isDSH && ["credential", "api key", "api_key", "401", "unauthorized", "authenticat"].contains(where: text.contains) {
             return "请先在 DeepSeek Harness 配置可用的官方模型凭据。工作站不会读取或保存密钥。"
+        }
+        if text.contains("not currently available in your location") || text.contains("not eligible for antigravity") {
+            return "Antigravity 提示当前账号或所在地区暂不可用。请在官方客户端核对使用资格。"
         }
         if ["quota", "429", "rate limit", "resource_exhausted", "capacity"].contains(where: text.contains) {
             return "额度不足或请求受限。请在官方客户端检查配额。"

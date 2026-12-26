@@ -203,6 +203,17 @@ struct BridgeView: View {
                 }
                     .environment(\.workstationPalette, palette)
                     .environment(\.workstationTextScale, scale)
+            case .gemini(let turn):
+                GeminiTransferView(model: model, team: model.team, turn: turn)
+                    .environment(\.workstationPalette, palette)
+            case .comparison(let target):
+                ReviewComparisonView(model: model, target: target)
+                    .environment(\.workstationPalette, palette)
+                    .environment(\.workstationTextScale, scale)
+            case .excerpts(let clips):
+                RelaySetup(existing: nil, excerpts: clips) { draft in try model.startExcerpts(draft) }
+                    .environment(\.workstationPalette, palette)
+                    .environment(\.workstationTextScale, scale)
             case .settings:
                 SettingsView(
                     themeStore: themeStore, stageManager: stage,
@@ -249,9 +260,22 @@ struct BridgeView: View {
                     Button(model.isTranscript ? "退出只读" : "退出示例") { model.toggleExample() }
                         .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(palette.accent)
                 } else {
-                    Text("无语工作站").font(.system(size: 12, weight: .semibold))
+                    if model.excerptIDs.isEmpty {
+                        Text("无语工作站").font(.system(size: 12, weight: .semibold))
+                    } else {
+                        Button { model.reviewExcerpts() } label: {
+                            Label("摘录 \(model.excerptIDs.count)", systemImage: "bookmark.fill")
+                                .font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.returnLine)
+                        }
+                        .buttonStyle(.plain).help("整理选中的摘录，交给新团队")
+                        .contextMenu {
+                            Button("整理并交接…") { model.reviewExcerpts() }
+                            Button("清空已选摘录") { model.clearExcerpts() }
+                        }
+                    }
                 }
                 Spacer()
+                ControlGlyph("waveform.path.ecg", "接力看板  ⌥⌘B") { model.onShowBoard?(nil) }
                 if let thread = model.selectedThread {
                     statusMenu(thread)
                     if !model.isReadOnly { options(thread) }
@@ -286,8 +310,7 @@ struct BridgeView: View {
 
     private func statusMenu(_ thread: ConversationThread) -> some View {
         let active = codexRunner.runningThreadID == thread.id || thread.status == .inProgress
-        let color = thread.root.relay?.phase == .failed ? palette.danger :
-            (active ? palette.returnLine : (thread.status.isActive ? palette.accent : palette.muted))
+        let color = BoardPhase.read(thread).color(palette)
         return Menu {
             ForEach(PacketStatus.allCases) { status in
                 Button(status.label) { model.setStatus(status, for: thread) }
@@ -295,7 +318,7 @@ struct BridgeView: View {
         } label: {
             HStack(spacing: 5) {
                 Circle().fill(color).frame(width: 6, height: 6)
-                Text(thread.root.relay?.phase.title ?? (active ? "进行中" : thread.status.label)).font(.system(size: 11.5, weight: .medium))
+                Text(thread.root.relay?.displayPhase ?? (active ? "进行中" : thread.status.label)).font(.system(size: 11.5, weight: .medium))
             }
             .foregroundStyle(color)
             .padding(.horizontal, 9).padding(.vertical, 4)
@@ -429,7 +452,7 @@ struct BridgeView: View {
                 Button { model.openRelay() } label: {
                     HStack(spacing: 7) {
                         Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 14, weight: .semibold))
-                        Text("自动协作").workstationFont(12, weight: .semibold).lineLimit(1)
+                        Text(GoogleRoute.saved() == .desktop ? "新建协作" : "自动协作").workstationFont(12, weight: .semibold).lineLimit(1)
                         Spacer(minLength: 2)
                         Image(systemName: "plus").font(.system(size: 10, weight: .medium))
                     }
@@ -438,7 +461,7 @@ struct BridgeView: View {
                     .background(palette.accentWash.opacity(0.77), in: RoundedRectangle(cornerRadius: 8))
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 9)
-                    .help("新建自动协作（⇧⌘N）")
+                    .help("新建协作（⇧⌘N）")
             }
             HStack(spacing: 4) {
                 Menu {
@@ -520,7 +543,7 @@ struct BridgeView: View {
                 Spacer(minLength: 3)
                 ControlGlyph("rectangle.split.2x1", "分屏与接力", size: 13) {
                     if model.isReadOnly { model.toggleExample() }
-                    model.applySplit(.codex, .antigravity)
+                    model.applySplit(.codex, GoogleRoute.saved().client)
                 }.disabled(model.isReadOnly)
                 if !stage.isAccessibilityTrusted {
                     ControlGlyph("lock", "授权窗口分屏", size: 12) { stage.requestAccessibilityPermission() }
@@ -570,12 +593,13 @@ private struct SidebarRow: View {
     }
     private var label: String {
         if failed { return thread.latest.delivery?.state == .failed ? "未送达" : "执行失败" }
-        if let phase = thread.root.relay?.phase { return phase == .completed ? "已完成" : phase.title }
+        if let state = thread.root.relay { return state.phase == .completed ? "已完成" : state.displayPhase }
         if let agent = thread.waitingFor, thread.status == .open { return "待 \(agent.groupShortName)" }
         return thread.status.label
     }
     private var tone: Color {
         if failed { return palette.danger }
+        if thread.root.relay?.waitingForDesktop == true { return palette.warning }
         if let phase = thread.root.relay?.phase, [.paused, .needsUser, .limit].contains(phase) { return palette.warning }
         return thread.isActive ? palette.returnLine : palette.quiet
     }
@@ -635,7 +659,9 @@ struct SessionActions: View {
     var body: some View {
         Button("接力给 \((thread.waitingFor ?? thread.latest.to).label)") { model.dispatchThread(thread, splitWithSender: false) }
         Button("双拼并复制接力指令") { model.dispatchThread(thread, splitWithSender: true) }
-        Button("复制全自动协同指令并打开 Antigravity") { model.launchAutoPilotInAntigravity(for: thread) }
+        if GoogleRoute.saved() == .antigravity {
+            Button("复制全自动协同指令并打开 Antigravity") { model.launchAutoPilotInAntigravity(for: thread) }
+        }
         Menu("直跑 Codex") {
             Button("只读审查") { model.runCodexAutonomously(for: thread, sandbox: .readOnly) }
             Button("允许修改项目代码") { model.runCodexAutonomously(for: thread, sandbox: .workspaceWrite) }
@@ -658,6 +684,13 @@ private struct NewSessionView: View {
             let diameter = min(small ? 60 : 84, max(45, area / 7.7))
             VStack(spacing: 0) {
                 Spacer(minLength: 10)
+                if GoogleRoute.saved() == .desktop {
+                    Label("Gemini 桌面交接", systemImage: "macwindow")
+                        .font(.system(size: 11.5, weight: .medium)).foregroundStyle(palette.returnLine)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(palette.successWash, in: Capsule())
+                        .padding(.bottom, small ? 9 : 13)
+                }
                 Text("让谁先接手？")
                     .font(.system(size: small ? 20 : min(30, 22 * scale), weight: .semibold))
                     .foregroundStyle(palette.ink)
@@ -683,7 +716,8 @@ private struct NewSessionView: View {
                             if inside { hovering = client } else if hovering == client { hovering = nil }
                         }
                         .accessibilityAddTraits(chosen ? .isSelected : [])
-                        .help("选择 \(client.groupName) 负责本次任务")
+                        .disabled(GoogleRoute.saved() == .desktop && client == .claude)
+                        .help(GoogleRoute.saved() == .desktop && client == .claude ? "Claude 的自动协作需在设置中启用反重力" : "选择 \(client.dockLabel) 负责本次任务")
                     }
                 }.frame(maxWidth: min(area, 528))
                 VStack(alignment: .leading, spacing: 12) {
@@ -709,8 +743,13 @@ private struct NewSessionView: View {
                     .strokeBorder(focused ? palette.accent.opacity(0.85) : palette.line))
                 .shadow(color: .black.opacity(0.044), radius: 9, y: 3)
                 .padding(.top, small ? 20 : 32)
-                Button { model.toggleExample() } label: { Label("查看时间线示例", systemImage: "play.circle") }
-                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(palette.muted)
+                HStack(spacing: 15) {
+                    Button { model.onShowTour?() } label: {
+                        Label("试试接力看板", systemImage: "waveform.path.ecg").foregroundStyle(palette.returnLine)
+                    }.help("四步并行接力演示，不调用模型")
+                    Rectangle().fill(palette.line).frame(width: 1, height: 12)
+                    Button { model.toggleExample() } label: { Label("查看时间线示例", systemImage: "play.circle") }
+                }.buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(palette.muted)
                     .padding(.top, small ? 14 : 21)
                 Spacer(minLength: 16)
             }

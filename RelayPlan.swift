@@ -36,6 +36,20 @@ struct RelayPlan: Codable, Sendable, Equatable {
     var sharedPaths: [String]? = nil
     var projectPath: String? = nil
     var unifiedGoogle: Bool? = true
+    // Optional so that existing ACP checkpoints retain their original transport.
+    var desktopGemini: Bool? = nil
+    var usesDesktop: Bool { desktopGemini == true }
+    var requiresAntigravity: Bool {
+        participants.contains(.antigravity) || participants.contains(.claude) ||
+            (participants.contains(.gemini) && !usesDesktop)
+    }
+
+    static func desktop(lead: Client = .codex) -> Self {
+        let first: Client = lead.group == .antigravity ? .gemini : lead
+        let members: [Client] = [first] + [Client.codex, .gemini].filter { $0 != first }
+        return RelayPlan(mode: first == .codex ? .roundtable : .adaptive, participants: members,
+                         desktopGemini: true)
+    }
 
     func name(_ client: Client) -> String {
         guard unifiedGoogle == true, client.group == .antigravity else { return client.label }
@@ -95,7 +109,8 @@ struct RelayPlan: Codable, Sendable, Equatable {
     }
 
     func runtime(for client: Client) -> String {
-        switch client {
+        if usesDesktop && client == .gemini { return "Gemini 桌面端 · 人工确认" }
+        return switch client {
         case .codex: "Codex CLI"
         case .dsh: "\(Self.displayModel(model(for: client))) · DSH ACP"
         default: "\(Self.displayModel(model(for: client))) · Antigravity ACP"
@@ -115,7 +130,10 @@ struct RelayPlan: Codable, Sendable, Equatable {
         guard ![.roundtable, .parallel].contains(mode) || maxTurns >= participants.count + 1 else {
             throw BridgeError("全员会审需要每位成员发言，再由负责人汇总。请增加轮数。")
         }
-        for client in participants where client != .codex {
+        guard !usesDesktop || !requiresAntigravity else {
+            throw BridgeError("桌面模式不启动 Antigravity 或其 Claude 实例。请重新选择协作成员。")
+        }
+        for client in participants where client != .codex && !(usesDesktop && client == .gemini) {
             guard Self.belongs(model(for: client), to: client) else {
                 throw BridgeError("\(client.label) 的模型不在可选范围内。")
             }
@@ -184,6 +202,10 @@ struct RelayCheckpoint: Codable, Sendable {
     }
 
     var isActive: Bool { phase == .running }
+    var waitingForDesktop: Bool {
+        isActive && plan.usesDesktop && next == .gemini && outstanding == nil
+    }
+    var displayPhase: String { waitingForDesktop ? "等待 Gemini 回信" : phase.title }
 }
 
 struct RelayRecord: Codable, Sendable {
@@ -249,6 +271,9 @@ struct RelayDecision: Sendable {
     static func providerNotice(_ text: String) -> String? {
         let first = String(text.prefix(600)).lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "⚠️❌*")))
+        if first.hasPrefix("eligibility check failed:") || first.hasPrefix("your current account is not eligible for antigravity") {
+            return "Antigravity 提示当前账号或所在地区暂不可用。请在官方客户端核对使用资格。"
+        }
         let limit = ["third-party quota reached", "quota reached", "quota exceeded", "rate limit exceeded",
                      "you have exhausted your", "you've hit your", "you have reached your usage limit",
                      "resource_exhausted", "model quota limit", "第三方模型额度已用完", "已达到使用上限"]

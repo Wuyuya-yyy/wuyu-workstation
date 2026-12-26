@@ -342,12 +342,35 @@ struct RunSummary: Codable, Sendable, Equatable {
     var commands = 0
     var nonzeroExits = 0
     var changedFiles: [String] = []
+    // Only totals returned by the current turn. Nil is different from a reported zero.
+    var reportedTokens: Int?
+
+    private static func count(_ raw: Any?) -> Int? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let value = Int(exactly: n), (0...1_000_000_000_000).contains(value) else { return nil }
+        return value
+    }
+
+    mutating func codexUsage(_ raw: Any?) {
+        guard let usage = raw as? [String: Any], let input = Self.count(usage["input_tokens"]),
+              let output = Self.count(usage["output_tokens"]) else { return }
+        // cached_input_tokens is already included in input_tokens.
+        reportedTokens = input + output
+    }
+
+    mutating func acpUsage(_ raw: Any?) {
+        guard let usage = raw as? [String: Any], let count = Self.count(usage["totalTokens"]) else { return }
+        // ACP token_usage reports deltas per call. usage_update.used is context occupancy.
+        let (sum, overflow) = (reportedTokens ?? 0).addingReportingOverflow(count)
+        if !overflow { reportedTokens = sum }
+    }
 
     var label: String {
         var parts = [String]()
         if commands > 0 { parts.append("运行 \(commands) 条命令") }
         if nonzeroExits > 0 { parts.append("\(nonzeroExits) 条非零退出") }
         if !changedFiles.isEmpty { parts.append("改动 \(changedFiles.count) 个文件") }
+        if let reportedTokens { parts.append("\(reportedTokens.formatted()) Token") }
         return parts.joined(separator: " · ")
     }
 }

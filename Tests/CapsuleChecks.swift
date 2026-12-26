@@ -46,6 +46,12 @@ enum CapsuleChecks {
                         CapsuleGeometry.persist(rect, edge: edge, visible: screen, defaults: d)
                         let back = CapsuleGeometry.saved(edge: edge, visible: screen, fallback: old, defaults: d)
                         expect(back == rect, "round trip \(rect) \(back)")
+                        let anchor = BoardAnchor(edge: edge, screen: screen, dock: rect)
+                        for h: CGFloat in [83, 340, 600] {
+                            let card = anchor.frame(width: h == 83 ? 332 : 392, height: h)
+                            expect(screen.contains(card) && !card.intersects(rect) && card.height > 0, "board inside \(edge)")
+                            expect(card.width >= 332, "board width independent of capsule")
+                        }
                         let geo = CapsuleGeometry(size: rect.size, vertical: edge.isVertical)
                         expect(geo.icon > 23 && geo.icon <= geo.pitch && geo.icon <= geo.thickness - 12, "content fits")
                         for index in 0..<6 {
@@ -70,6 +76,20 @@ enum CapsuleChecks {
             expect(event(0, pointer, false) == .none, "avoid immediate flash")
             expect(event(0.08, pointer, false) == .show, "reveal on edge \(edge)")
             let center = CGPoint(x: frame.midX, y: frame.midY), away = CGPoint(x: view.midX, y: view.midY)
+            let hud = BoardAnchor(edge: edge, screen: view, dock: frame).frame(height: 500)
+            let to = CGPoint(x: hud.midX, y: hud.midY)
+            var transition = BoardDeparture()
+            for step in 0...100 {
+                let f = CGFloat(step) / 100
+                let moved = CGPoint(x: (1-f)*center.x + f*to.x, y: (1-f)*center.y + f*to.y)
+                expect(!transition.shouldClose(moved, at: Double(step), dock: frame, panel: hud, held: false), "safe gap")
+            }
+            expect(!transition.shouldClose(.zero, at: 101, dock: frame, panel: hud, held: false), "close grace")
+            expect(!transition.shouldClose(.zero, at: 102, dock: frame, panel: hud, held: true), "hold pinned")
+            expect(!transition.shouldClose(.zero, at: 104, dock: frame, panel: hud, held: false), "unpin grace")
+            expect(transition.shouldClose(.zero, at: 104.4, dock: frame, panel: hud, held: false), "close on departure")
+            let floating = BoardAnchor(edge: edge, screen: view, dock: nil).frame(height: 83)
+            expect(view.contains(floating), "alerts work with collapsed dock")
             expect(event(0.6, center, true) == .none, "stay over panel")
             expect(event(0.7, away, true) == .none, "hold on departure")
             expect(event(1.3, away, true, busy: true) == .none, "no hiding during menu or drag")
