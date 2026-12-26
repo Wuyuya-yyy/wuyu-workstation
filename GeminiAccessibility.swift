@@ -59,18 +59,6 @@ extension GeminiElement {
         AXUIElementPerformAction(raw, kAXPressAction as CFString) == .success
     }
 
-    var newWindowMenuItem: Self? {
-        let files = node(kAXMenuBarAttribute)?.children.filter { ["文件", "File", "檔案"].contains($0.text(kAXTitleAttribute)) } ?? []
-        guard files.count == 1 else { return nil }
-        let options = files[0].children.first?.children.filter {
-            $0.role == kAXMenuItemRole && $0.enabled &&
-                ["新窗口", "新視窗", "New Window"].contains($0.text(kAXTitleAttribute))
-        } ?? []
-        return options.count == 1 ? options[0] : nil
-    }
-}
-
-extension GeminiElement {
     var identifier: String { text(kAXIdentifierAttribute) }
     var label: String { text(kAXDescriptionAttribute) }
 
@@ -78,7 +66,7 @@ extension GeminiElement {
         AXUIElementSetAttributeValue(raw, kAXValueAttribute as CFString, value as CFString) == .success
     }
 
-    /// Search native controls in a single detached window. Never traverse
+    /// Search native controls in a single hidden window. Never traverse
     /// browser content, sidebars, history or another document.
     func controls(depth: Int = 7, budget: Int = 128) -> [Self] {
         var result: [Self] = []
@@ -94,63 +82,9 @@ extension GeminiElement {
         return result
     }
 
-    var editor: Self? {
-        let nodes = controls()
-        let inputs = nodes.filter { $0.role == kAXTextAreaRole && $0.supports(kAXValueAttribute) }
-        guard inputs.count == 1, let prompt = inputs.first,
-              ["问问 Gemini", "Ask Gemini", "詢問 Gemini", "問問 Gemini"].contains(prompt.label),
-              nodes.contains(where: { $0.identifier == "chat-input-mode-ask" && $0.flag("AXSelected") }),
-              !nodes.contains(where: { $0.identifier == "codeModeExitButton" }) else { return nil }
-        return prompt
-    }
-}
-
-extension GeminiAccess {
-    /// Launch only a verified Google app. No login, account switching or
-    /// permission prompt is driven by the workstation.
-    @MainActor
-    static func process() async throws -> pid_t {
-        guard AXIsProcessTrusted() else { throw DesktopIssue.permission }
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
-        if running.count == 1, let client = running.first { return client.processIdentifier }
-        guard running.isEmpty, let url = Client.gemini.resolvedAppURL(),
-              Bundle(url: url)?.bundleIdentifier == bundle else { throw DesktopIssue.unavailable }
-        var binary: SecStaticCode?
-        var requirement: SecRequirement?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &binary) == errSecSuccess, let binary,
-              SecRequirementCreateWithString(identity as CFString, [], &requirement) == errSecSuccess,
-              let requirement, SecStaticCodeCheckValidity(binary, [], requirement) == errSecSuccess else {
-            throw DesktopIssue.identity
-        }
-        let options = NSWorkspace.OpenConfiguration()
-        options.activates = false
-        guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: options) else {
-            throw DesktopIssue.unavailable
-        }
-        return process.processIdentifier
-    }
-}
-
-extension GeminiElement {
     static let blankTitles: Set<String> = ["New chat", "New Chat", "发起新对话", "新對話", "發起新對話", "發起對話"]
-    var blank: Bool { Self.blankTitles.contains(text(kAXTitleAttribute)) }
-    func matchingComposer(_ desired: String) -> Self? {
-        guard blank, let editor, let value = editor.read(kAXValueAttribute) as? String,
-              value == desired, editor.node(kAXWindowAttribute) == self else { return nil }
-        let content = children.first?.children ?? []
-        guard content.count == 1, content[0].role == kAXScrollAreaRole else { return nil }
-        let children = content[0].children
-        let known = Set(["tab_stop_model_selector", "mic_button", "send_button", "stc_button", "chat-input-mode-toggle"])
-        let actions = Set(["附加","共享屏幕","Attach","Attach files","Share screen","附加檔案","分享螢幕","新增檔案"])
-        guard children.allSatisfy({ node in
-            if node.role == kAXScrollAreaRole { return node.children.contains(editor) }
-            if known.contains(node.identifier) { return true }
-            return node.role == kAXButtonRole && actions.contains(node.label)
-        }) else { return nil }
-        return editor
-    }
     var submitControl: Self? {
-        let buttons = controls().filter {
+        let buttons = (primaryChatPane ?? self).controls().filter {
             $0.identifier == "send_button" && $0.role == kAXButtonRole &&
                 ["提交","Submit","Send","发送","傳送"].contains($0.label) && $0.enabled
         }
@@ -161,7 +95,7 @@ extension GeminiElement {
     /// first row must still be the question we submitted. Never ask for text
     /// from another row, a sidebar, a draft or a different conversation.
     private func messageRows() -> [Self] {
-        let tables = children.first?.children.filter { $0.role == kAXScrollAreaRole } ?? []
+        let tables = (primaryChatPane ?? children.first)?.children.filter { $0.role == kAXScrollAreaRole } ?? []
         for table in tables {
             guard let content = table.children.first, content.role == kAXGroupRole else { continue }
             let rows = content.children.filter { $0.role == kAXRowRole }
@@ -182,7 +116,7 @@ extension GeminiElement {
 
     func replySnapshot(for request: DesktopRequest) -> DesktopSnapshot {
         let rows = messageRows()
-        let buttons = controls().filter { $0.role == kAXButtonRole }
+        let buttons = (primaryChatPane ?? self).controls().filter { $0.role == kAXButtonRole }
         let generating = buttons.contains {
             ["stop_button", "stop_response_button"].contains($0.identifier) ||
             ["停止回答","停止回覆","Stop response","Stop generating","停止生成"].contains($0.label)
@@ -241,24 +175,10 @@ extension GeminiElement {
         return DesktopSnapshot(fragments: texts, generating: generating, finished: finished)
     }
 
-    /// A successful send may create a conversation in Gemini's own history.
-    /// Only close its detached window, after the workstation has saved the reply.
-    func closeIfUntouched(_ request: DesktopRequest) {
-        let nodes = controls()
-        let inputs = nodes.filter { $0.role == kAXTextAreaRole && $0.supports(kAXValueAttribute) }
-        guard inputs.count == 1, let editor = inputs.first,
-              editor.read(kAXValueAttribute) as? String == "",
-              !nodes.contains(where: { $0.identifier == "send_button" || $0.identifier == "stop_button" }),
-              messageRows().count == 4 else { return }
-        let current = replySnapshot(for: request)
-        guard current.finished, !current.generating, !current.changed,
-              current.matched(request) != nil, editor.read(kAXValueAttribute) as? String == "" else { return }
-        _ = node(kAXCloseButtonAttribute)?.press()
-    }
 }
 
 /// AX calls can block, so all window handles live on this actor, not on the UI
-/// thread. One operation at a time also makes new-window identity unambiguous.
+/// thread. A hidden chat is reserved for just one in-flight request.
 actor NativeGeminiDesktop: GeminiDesktopChannel {
     static let shared = NativeGeminiDesktop()
     private struct Session {
@@ -268,36 +188,39 @@ actor NativeGeminiDesktop: GeminiDesktopChannel {
         let opened: TimeInterval
         var verified = false
         var alive: Bool { application.nodes(kAXWindowsAttribute).contains(window) }
+        var usable: Bool {
+            alive && QuietGemini.hidden(pid: pid, app: application, window: window)
+        }
+        func compose(_ value: String) -> GeminiElement? {
+            guard usable else { return nil }
+            return window.backgroundComposer(value)
+        }
     }
 
     private var sessions = [UUID: Session]()
     private var busy = false
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    private func newSession() async throws -> Session {
-        let pid = try await GeminiAccess.process()
-        guard let root = GeminiAccess.app(pid) else { throw DesktopIssue.identity }
-        for _ in 0..<40 {
+    private func quietSession() async throws -> Session {
+        let pid = try await QuietGemini.runningPID()
+        guard let app = GeminiAccess.app(pid) else { throw DesktopIssue.identity }
+        guard app.flag(kAXHiddenAttribute), !QuietGemini.onscreen(pid) else { throw DesktopIssue.notPrepared }
+        // A preceding reply can be committed just before the toolbar returns
+        // to a blank chat. Allow the existing window to settle, never create one.
+        for _ in 0..<8 {
             try Task.checkCancellation()
-            if let action = root.newWindowMenuItem {
-                guard let listing = root.read(kAXWindowsAttribute) as? [AXUIElement] else { throw DesktopIssue.newWindow }
-                let previous = listing.map(GeminiElement.init)
-                guard action.press() else { throw DesktopIssue.newWindow }
-                for _ in 0..<44 {
-                    try await Task.sleep(for: .milliseconds(160))
-                    let candidates = root.nodes(kAXWindowsAttribute).filter { !previous.contains($0) }
-                    if candidates.count > 1 { throw DesktopIssue.newWindow }
-                    guard let win = candidates.first, win.matchingComposer("") != nil else { continue }
-                    try await Task.sleep(for: .milliseconds(200))
-                    guard root.nodes(kAXWindowsAttribute).filter({ !previous.contains($0) }) == [win],
-                          win.matchingComposer("") != nil, win.submitControl == nil else { throw DesktopIssue.unsafeInput }
-                    return Session(pid: pid, application: root, window: win, opened: now)
-                }
-                throw DesktopIssue.unsafeInput
+            let windows = app.nodes(kAXWindowsAttribute).filter { $0.primaryChatPane != nil }
+            guard windows.count == 1, let window = windows.first,
+                  QuietGemini.hidden(pid: pid, app: app, window: window) else { throw DesktopIssue.notPrepared }
+            if window.backgroundComposer("") != nil, window.submitControl == nil {
+                let session = Session(pid: pid, application: app, window: window, opened: now)
+                try await Task.sleep(for: .milliseconds(200))
+                guard session.compose("") != nil, window.submitControl == nil else { throw DesktopIssue.backgroundLost }
+                return session
             }
             try await Task.sleep(for: .milliseconds(160))
         }
-        throw DesktopIssue.newWindow
+        throw DesktopIssue.notPrepared
     }
 
     func exchange(_ request: DesktopRequest, beforeSubmit: @MainActor @Sendable () throws -> Void,
@@ -314,6 +237,8 @@ actor NativeGeminiDesktop: GeminiDesktopChannel {
         try Task.checkCancellation()
         guard now < deadline else { throw DesktopIssue.timeout }
         sessions = sessions.filter { now - $0.value.opened < 86_400 }
+        let lease = try QuietGeminiLease()
+        defer { withExtendedLifetime(lease) {} }
         let session: Session
         if request.resuming {
             await progress(.reconnecting)
@@ -325,33 +250,31 @@ actor NativeGeminiDesktop: GeminiDesktopChannel {
             guard sessions[request.id] == nil else { throw DesktopIssue.unknownDelivery }
             let prompt = request.prompt
             guard prompt.utf8.count <= BridgeStore.maxBodyBytes else { throw DesktopIssue.tooLarge }
-            await progress(.opening)
-            session = try await newSession()
+            await progress(.background)
+            session = try await quietSession()
             try Task.checkCancellation()
             await progress(.composing)
             let win = session.window
-            guard session.alive, let input = win.matchingComposer(""), input.replacingText(with: prompt) else {
+            guard let input = session.compose(""), input.replacingText(with: prompt) else {
                 throw DesktopIssue.unsafeInput
             }
             var pressed = false
             defer {
-                if !pressed, session.alive, let editor = win.matchingComposer(prompt) {
-                    if editor.replacingText(with: ""), win.matchingComposer("") != nil {
-                        _ = win.node(kAXCloseButtonAttribute)?.press()
-                    }
+                if !pressed, let editor = session.compose(prompt) {
+                    _ = editor.replacingText(with: "")
                 }
             }
             for _ in 0..<16 {
                 try await Task.sleep(for: .milliseconds(140))
-                guard session.alive, input.text(kAXValueAttribute) == prompt else { throw DesktopIssue.changed }
+                guard session.usable, input.text(kAXValueAttribute) == prompt else { throw DesktopIssue.changed }
                 guard win.submitControl != nil else { continue }
-                guard win.matchingComposer(prompt) == input, now < deadline else { throw DesktopIssue.changed }
+                guard session.compose(prompt) == input, now < deadline else { throw DesktopIssue.changed }
                 try await beforeSubmit()
                 try Task.checkCancellation()
                 // Last read is on the exact window and editor set above. Never
                 // fall back to Return, global keyboard focus, or pointer position.
-                guard session.alive, win.matchingComposer(prompt) == input, let submit = win.submitControl,
-                      submit.node(kAXWindowAttribute) == win, input.text(kAXValueAttribute) == prompt else {
+                guard session.compose(prompt) == input, let submit = win.submitControl,
+                      submit.node(kAXWindowAttribute) == win, input.text(kAXValueAttribute) == prompt, session.usable else {
                     throw DesktopIssue.changed
                 }
                 try Task.checkCancellation()
@@ -370,6 +293,7 @@ actor NativeGeminiDesktop: GeminiDesktopChannel {
         while now < deadline {
             try await Task.sleep(for: .milliseconds(430))
             guard session.alive else { throw DesktopIssue.notFound }
+            guard session.usable else { throw DesktopIssue.backgroundLost }
             let snapshot = session.window.replySnapshot(for: request)
             let raw = snapshot.matched(request)
             if snapshot.changed {
@@ -392,10 +316,16 @@ actor NativeGeminiDesktop: GeminiDesktopChannel {
     }
 
     func release(_ id: UUID) async {
-        guard let session = sessions.removeValue(forKey: id),
-              session.verified, session.alive, GeminiAccess.verified(session.pid) else { return }
+        guard let session = sessions.removeValue(forKey: id), session.verified, session.usable,
+              GeminiAccess.verified(session.pid) else { return }
         let token = DesktopRequest(id: id, text: "", timeout: 0, resuming: true)
-        session.window.closeIfUntouched(token)
+        // Called only after the reply is durably saved. Never use the File
+        // menu, close a window or issue a second prompt during cleanup.
+        guard session.window.resetBackgroundChat(token, pid: session.pid, app: session.application) else { return }
+        for _ in 0..<12 {
+            if !session.usable || session.compose("") != nil { return }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
     }
 }
 
@@ -406,20 +336,23 @@ extension NativeGeminiDesktop {
         guard !busy else { throw BridgeError("当前有交接正在进行，请稍后检测。") }
         busy = true
         defer { busy = false }
-        let session = try await newSession()
+        let lease = try QuietGeminiLease()
+        defer { withExtendedLifetime(lease) {} }
+        let session = try await quietSession()
         let win = session.window
         let text = "无语工作站 · 本机输入测试\n这段文字不会发送。"
-        guard let editor = win.matchingComposer(""), editor.replacingText(with: text) else { throw DesktopIssue.unsafeInput }
+        guard let editor = session.compose(""), editor.replacingText(with: text) else { throw DesktopIssue.unsafeInput }
         defer {
-            if session.alive, let ownEditor = win.matchingComposer(text), ownEditor.replacingText(with: ""),
-               ownEditor.text(kAXValueAttribute).isEmpty, win.blank {
-                _ = win.node(kAXCloseButtonAttribute)?.press()
-            }
+            if let own = session.compose(text) { _ = own.replacingText(with: "") }
         }
         for _ in 0..<15 {
             try await Task.sleep(for: .milliseconds(145))
             guard session.alive else { throw DesktopIssue.changed }
-            if let submit = win.submitControl, win.matchingComposer(text) == editor, submit.node(kAXWindowAttribute) == win {
+            guard session.usable else { throw DesktopIssue.backgroundLost }
+            if let submit = win.submitControl, session.compose(text) == editor, submit.node(kAXWindowAttribute) == win {
+                guard editor.replacingText(with: ""), editor.read(kAXValueAttribute) as? String == "" else {
+                    throw DesktopIssue.changed
+                }
                 return
             }
         }

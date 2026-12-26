@@ -6,7 +6,7 @@ xcrun swiftc -swift-version 6 -j 4 -parse-as-library RelayPlan.swift BridgeStore
 .build/tests/checks
 xcrun swiftc -swift-version 6 -j 4 -DBRIDGE_CLI_ONLY RelayPlan.swift BridgeStore.swift GitContextHelper.swift MCPServer.swift main.swift -o .build/tests/cli
 python3 Tests/ProtocolChecks.py .build/tests/cli
-xcrun swiftc -swift-version 6 -j 4 -parse-as-library RelayPlan.swift BridgeStore.swift SessionTimeline.swift RelayBoard.swift RelayTour.swift LocalTranscript.swift SessionExample.swift GeminiAccessibility.swift GeminiDesktop.swift GeminiTurn.swift TeamRelay.swift QuotaReading.swift AgentTransport.swift CodexRunner.swift GitContextHelper.swift Tests/BoardChecks.swift Tests/DesktopChecks.swift Tests/RelayChecks.swift -o .build/tests/relay-checks
+xcrun swiftc -swift-version 6 -j 4 -parse-as-library RelayPlan.swift BridgeStore.swift SessionTimeline.swift RelayBoard.swift RelayTour.swift LocalTranscript.swift SessionExample.swift GeminiBackground.swift GeminiAccessibility.swift GeminiDesktop.swift GeminiTurn.swift TeamRelay.swift QuotaReading.swift AgentTransport.swift CodexRunner.swift GitContextHelper.swift Tests/BoardChecks.swift Tests/DesktopChecks.swift Tests/RelayChecks.swift -o .build/tests/relay-checks
 .build/tests/relay-checks
 xcrun swiftc -swift-version 6 -j 3 -parse-as-library RelayPlan.swift BridgeStore.swift CapsuleGeometry.swift BoardGeometry.swift WindowStageManager.swift Tests/CapsuleChecks.swift -o .build/tests/check-dock
 .build/tests/check-dock

@@ -112,7 +112,7 @@ struct RelayPlan: Codable, Sendable, Equatable {
     }
 
     func runtime(for client: Client) -> String {
-        if usesDesktop && client == .gemini { return autoDesktop ? "Gemini 桌面端 · 自动交接" : "Gemini 桌面端 · 人工确认" }
+        if usesDesktop && client == .gemini { return autoDesktop ? "Gemini 桌面端 · 后台交接" : "Gemini 桌面端 · 人工确认" }
         return switch client {
         case .codex: "Codex CLI"
         case .dsh: "\(Self.displayModel(model(for: client))) · DSH ACP"
@@ -216,7 +216,7 @@ struct RelayCheckpoint: Codable, Sendable {
     var waitingForDesktop: Bool { isDesktopTurn && (!plan.autoDesktop || desktopHelp != nil) }
     var displayPhase: String {
         if waitingForDesktop { return desktopHelp == nil ? "等待 Gemini 回信" : "Gemini 待接管" }
-        if isDesktopTurn { return desktopAttempt == nil ? "连接 Gemini 桌面端" : "Gemini 自动交接中" }
+        if isDesktopTurn { return desktopAttempt == nil ? "检查 Gemini 后台" : "Gemini 后台交接中" }
         return phase.title
     }
 }

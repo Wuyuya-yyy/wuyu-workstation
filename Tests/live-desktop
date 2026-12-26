@@ -7,6 +7,6 @@ if [ "${WUYU_LIVE_DESKTOP:-}" != 1 ] || [ "$#" != 1 ] || [ -e "$1" ]; then
 fi
 mkdir -p .build/tests
 xcrun swiftc -swift-version 6 -j 4 -parse-as-library RelayPlan.swift BridgeStore.swift SessionTimeline.swift \
-  GeminiAccessibility.swift GeminiDesktop.swift GeminiTurn.swift TeamRelay.swift QuotaReading.swift \
+  GeminiBackground.swift GeminiAccessibility.swift GeminiDesktop.swift GeminiTurn.swift TeamRelay.swift QuotaReading.swift \
   AgentTransport.swift CodexRunner.swift GitContextHelper.swift Tests/LiveDesktop.swift -o .build/tests/live-desktop
 exec .build/tests/live-desktop "$1"

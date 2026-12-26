@@ -30,11 +30,11 @@ struct GeminiTransferView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     if let help = turn.help {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("自动交接需要处理", systemImage: "exclamationmark.circle.fill")
+                            Label(turn.sendAttempt == nil ? "等待后台就绪" : "后台交接需要处理", systemImage: "exclamationmark.circle.fill")
                                 .font(.system(size: 13, weight: .semibold))
                             Text(help).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                             HStack {
-                                Button(turn.sendAttempt == nil ? "重试自动交接" : "只检查原窗口") {
+                                Button(turn.sendAttempt == nil ? "后台重试" : "只检查原窗口") {
                                     do { try team.retryDesktop(turn); model.sheet = nil }
                                     catch { self.error = true; feedback = error.localizedDescription }
                                 }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
@@ -57,9 +57,11 @@ struct GeminiTransferView: View {
                     if turn.sendAttempt == nil {
                         editor($turn.outgoing, title: "交给 Gemini 的文字", height: turn.help == nil ? 186 : 106)
                         HStack(spacing: 9) {
-                            Button { copy(open: true) } label: {
-                                Label("复制并打开 Gemini", systemImage: "arrow.up.forward.app")
-                            }.buttonStyle(WorkstationButtonStyle(.primary, compact: true))
+                            if turn.help == nil {
+                                Button { copy(open: true) } label: {
+                                    Label("复制并打开 Gemini", systemImage: "arrow.up.forward.app")
+                                }.buttonStyle(WorkstationButtonStyle(.primary, compact: true))
+                            }
                             Button("仅复制") { copy(open: false) }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
                             Spacer()
                             Text("\(turn.outgoing.count) 字").monospacedDigit().foregroundStyle(p.quiet)
@@ -74,9 +76,6 @@ struct GeminiTransferView: View {
                         .font(.system(size: 12, weight: .medium)).padding(11)
                         .background(p.field, in: RoundedRectangle(cornerRadius: 9))
                         HStack {
-                            Button("查看 Gemini") {
-                                if let url = Client.gemini.resolvedAppURL() { NSWorkspace.shared.open(url) }
-                            }.buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
                             Text("若已收到答案，可在下方补录本轮回信。").font(.system(size: 11.5)).foregroundStyle(p.muted)
                         }
                     }

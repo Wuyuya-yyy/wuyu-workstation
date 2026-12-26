@@ -198,7 +198,7 @@ extension WindowProbe {
             .environment(\.workstationPalette, light), 650, min(760, max(455, (NSScreen.main?.visibleFrame.height ?? 850) - 92)))
         try render(setup, "gemini-setup")
         let prefs = makeWindow(BoardSettings().padding(12).foregroundStyle(light.ink)
-            .background(light.canvas).environment(\.workstationPalette, light).tint(light.accent), 600, 415)
+            .background(light.canvas).environment(\.workstationPalette, light).tint(light.accent), 600, 445)
         try render(prefs, "gemini-preferences")
         model.refresh(initial: true)
         let start = makeWindow(BridgeView(model: model), 820, 500)

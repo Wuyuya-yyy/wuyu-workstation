@@ -14,11 +14,11 @@
 
 <p align="center">
   <strong>让 AI 在 Mac 上互相提问、分工复核，把结果交回给你。</strong><br>
-  3.3 · Codex 和独立 Gemini 桌面端可以自动交接文字任务。
+  3.4 · Gemini 在后台交接，进度留在悬浮栏。
 </p>
 
 <p align="center">
-  <a href="#gemini-桌面交接">桌面自动交接</a> &nbsp;·&nbsp;
+  <a href="#gemini-桌面交接">后台交接</a> &nbsp;·&nbsp;
   <a href="#接力看板">接力看板</a> &nbsp;·&nbsp;
   <a href="#协作演示">真实回放</a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
@@ -29,7 +29,44 @@
 
 ## Gemini 桌面交接
 
-选 Codex 起草，交给独立 Gemini 桌面端复核，再由 Codex 核对并汇总。点一次「开始协作」，工作站会打开新对话、写入任务、提交并取回回复。**不需要来回复制粘贴。** 也可以选 Gemini 先接手。
+让 Codex 起草、Gemini 复核、Codex 汇总，或让 Gemini 先接手。工作站只使用你已经隐藏的 Gemini 主窗口。**不会为自动交接启动 Gemini、打开新窗口或切换前台应用。**
+
+<p align="center">
+  <img src="docs/media/3.4/progress.gif" width="300" alt="悬浮栏依次显示 Codex 起草、Gemini 回答、Codex 汇总和接力完成">
+  <br><sub>3.4 悬浮进度示例 · 鼠标可穿透，完成后自动收起</sub>
+</p>
+
+### 开启自动交接
+
+1. [安装工作站](#快速开始)，登录 Codex CLI 和独立 Gemini。在 Gemini **主窗口**选「对话」，留一个没有草稿、附件或历史的空白对话。按 <kbd>⌘</kbd> <kbd>H</kbd> 隐藏整个 Gemini 应用。最小化和切到其他应用都不等于隐藏。
+2. 在工作站按 <kbd>⌘</kbd> <kbd>,</kbd>，进入[接力看板与提醒](docs/media/3.4/settings.png)，将运行端设为「Gemini 桌面端」，打开「新任务默认后台交接 Gemini」。首次使用需要在 macOS 辅助功能设置中允许无语工作站。点「检测后台」只核对隐藏对话和输入控件，不会提交消息。
+3. 按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，确认成员旁的「后台交接」已开启。选择「全员会审」并点「开始协作」。工作站把任务发到预留的空白对话，取回完整回信，再交还负责人。
+
+保存回信后，工作站会尝试在同一隐藏窗口内切回空白对话。窗口保持隐藏、对话仍为空白时，下一轮可以直接复用。工作站不会删除 Gemini 自己保存的历史。
+
+<table>
+  <tr><td width="56%"><strong>任务配置</strong></td><td width="44%"><strong>悬停查看第二轮</strong></td></tr>
+  <tr>
+    <td valign="top"><a href="docs/media/3.4/team.png"><img src="docs/media/3.4/team.png" width="100%" alt="Codex 负责起草和汇总，Gemini 桌面端开启后台交接"></a></td>
+    <td valign="top"><a href="docs/media/3.4/board.png"><img src="docs/media/3.4/board.png" width="100%" alt="展开接力看板，显示 Gemini 正在后台回答"></a></td>
+  </tr>
+</table>
+
+### 未就绪时怎么办
+
+<p align="center"><img src="docs/media/3.4/standby.png" width="260" alt="等待空白对话的悬浮栏状态"></p>
+
+Gemini 没开、仍在前台、有草稿、对话不为空或无法确认窗口时，工作站只在悬浮栏提示，保留已完成的轮次。准备好空白对话并按 <kbd>⌘</kbd> <kbd>H</kbd> 隐藏后，悬停无语头像，点[后台重试](docs/media/3.4/waiting.png)。若本轮可能已提交，按钮会改为「只检查原窗口」，不重复发送。
+
+- 进度条只显示成员、当前动作、轮次及耗时。它不接收键盘和鼠标事件，不显示标题、正文，不播放交接提示音。固定流程分段显示当前轮次，自主分工只标明当前轮次。
+- 自动交接期间可以继续使用其他应用。若你切回 Gemini 或编辑了该对话，工作站会停止自动操作，等待你处理。
+- 不希望工作站使用隐藏对话时，关闭成员旁的「后台交接」，保留[人工交接卡](docs/media/3.2/gemini-card.png)。
+
+### 双向接力实测
+
+3.4 在隐藏的 Gemini 主窗口内完成了数字题接力。Gemini 选取 37，Codex 读取回复后计算得到 50。窗口保持隐藏，未观测到 Gemini 激活或新增可见窗口。输入焦点观察及测试边界见[验收记录](design-qa.md)。
+
+下方保留 3.3 版本的真实对话回放，用于查看消息之间的对应关系。3.4 已移除自动新建窗口的行为。
 
 <p align="center">
   <picture>
@@ -46,30 +83,14 @@
 
 下载后在工作站按 <kbd>⌘</kbd> <kbd>O</kbd> 打开。回放不会重新执行任务。两次用时只代表这两道测试题。
 
-### 开启自动交接
-
-1. [安装工作站](#快速开始)，登录 Codex CLI 和 Mac 上的独立 Gemini 应用。在 Gemini 里选好你希望使用的模型。
-2. 按 <kbd>⌘</kbd> <kbd>,</kbd> 打开设置，在「接力看板与提醒」把运行端切到「Gemini 桌面端」。允许无语工作站使用 macOS 辅助功能。点「检测连接」会临时打开空白对话、测试输入和提交控件，**不会发消息**。
-3. 打开「新任务默认自动交接 Gemini」。也可以只在本次协作的成员列表打开「自动交接」。按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，保留 Codex 负责的「全员会审」，确认材料和权限后开始。
-
-<table>
-  <tr><td width="56%"><strong>本次任务的自动交接开关</strong></td><td width="44%"><strong>看板里的第二轮</strong></td></tr>
-  <tr>
-    <td valign="top"><a href="docs/media/3.3/team.png"><img src="docs/media/3.3/team.png" width="100%" alt="新建协作，Codex 负责，Gemini 桌面端已开启自动交接。"></a></td>
-    <td valign="top"><a href="docs/media/3.3/board.png"><img src="docs/media/3.3/board.png" width="100%" alt="隔离示例里第二轮的接力看板显示 Gemini 桌面端正在回答。"></a></td>
-  </tr>
-</table>
-
-[运行端和默认设置](docs/media/3.3/settings.png) · [异常时的接管卡](docs/media/3.3/recovery.png)
-
 <details>
 <summary><strong>自动化边界、失败恢复和人工模式</strong></summary>
 
-- 独立桌面模式通过 macOS 辅助功能操作 Google 签名的 Gemini 应用。每轮新开普通对话，使用已有登录，不调用 Antigravity、独立 Claude 或 Gemini API。自动收发不读写剪贴板。
-- 自动交接适用于文字、代码和明确选中的文本材料。服务会收到原任务、所需历史与本轮材料，可能在 Gemini 里留下对话。不要在接力窗口另发问题、输入草稿或切换模式。保存回复后，工作站会尝试关闭自己新建且无人继续编辑的窗口，不删除服务端历史。
+- 独立桌面模式通过 macOS 辅助功能操作 Google 签名的 Gemini 应用。只使用已隐藏的空白主对话，沿用已有登录，不调用 Antigravity、独立 Claude 或 Gemini API。自动收发不读写剪贴板。
+- 自动交接适用于文字、代码和明确选中的文本材料。服务会收到原任务、所需历史与本轮材料，可能在 Gemini 里留下对话。只有在回复已保存、对话标记匹配、窗口仍隐藏且输入区无新草稿时，工作站才会尝试在原窗口切换至空白对话。
 - 工作站核对本轮问题、回复首尾标记、回答结束状态和正文稳定性。未核对完整时进入接管卡，不将半段回复交给下游。只有确认未尝试提交时才可以重试发送。尝试提交后只能检查原窗口，重启后如果原窗口无法关联，需要补录。暂停不保证撤回已发给服务的请求。
 - 关闭自动交接可沿用[人工确认卡](docs/media/3.2/gemini-card.png)。旧任务保留创建时的选择，新设置不会触发自动补发。读取历史、打开回放或仅启动应用都不会启动模型。
-- 已在 Gemini for Mac 1.159.5.1849 的中文界面验证。应用更新、界面语言、登录状态或权限变化都可能让控件无法识别。遇到问题先用「检测连接」确认。
+- 已在 Gemini for Mac 1.159.5.1849 的中文界面验证。应用更新、界面语言、登录状态或权限变化都可能让控件无法识别。遇到问题先用「检测后台」确认。
 
 </details>
 
@@ -109,7 +130,7 @@
 
 ### 提醒与用量
 
-- 收到手动回信、整组完成或需要处理时，在屏幕边缘提醒。并行分支回信只更新进度。提醒默认隐藏标题和正文，可在设置中单独关闭提醒或提示音。
+- 独立 Gemini 后台任务只用悬浮进度条。其他会话收到手动回信、整组完成或需要处理时，在屏幕边缘提醒。并行分支回信只更新进度。提醒默认隐藏标题和正文，可在设置中单独关闭提醒或提示音。
 - 近 24 小时的柱形图按小时统计工作站里未归档的回信。Token 仅累加运行端随回信上报的用量，部分回信有读数时会显示覆盖份数。工作站不扫描其他客户端的历史。
 - 在「查额度」中点击查询，工作站才会向所选官方运行端读取额度。支持 [Codex 的额度窗口](https://developers.openai.com/codex/app-server/)和 [Antigravity 的模型组额度](https://antigravity.google/docs/cli/commands/usage/)。结果仅留在内存中，过了重置时间会提示刷新。独立 Gemini 和 DSH 的额度请在对应客户端查看。
 
@@ -141,7 +162,7 @@ Codex 写好页码压缩函数后，Gemini 提出一个容易漏掉的情况。�
 
 ## 快速开始
 
-**v3.3.0** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
+**v3.4.0** · 原生 macOS 应用 · Swift 6 · SwiftUI + AppKit
 
 准备好 Xcode Command Line Tools，在终端运行以下命令。
 
@@ -156,7 +177,7 @@ cd wuyu-workstation
 
 **先看效果**　新会话首页有「试试接力看板」和「查看时间线示例」。两种示例都能离线使用。
 
-**通过独立 Gemini 发起协作**　按[开启自动交接](#开启自动交接)配置。需要先审阅每次发送的文字时，可以关闭当次的自动交接开关。
+**通过独立 Gemini 发起协作**　按[开启自动交接](#开启自动交接)配置。需要先审阅每次发送的文字时，可以关闭当次的「后台交接」。
 
 **通过 Antigravity 发起协作**　登录所需的[运行端](#协作成员)，按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>N</kbd>，选 Codex 当负责人，保留两个 Gemini 实例。选「并行分工」和「仅会话」，输入任务后点「开始协作」。
 
@@ -221,7 +242,7 @@ cd wuyu-workstation
 | 成员 | 运行方式 | 使用提示 |
 | --- | --- | --- |
 | **Codex** | [Codex CLI](https://developers.openai.com/codex/noninteractive/) | 先完成官方登录。可根据项目权限检查、实现和验证代码。 |
-| **Gemini 桌面端** | [自动交接或人工确认](#gemini-桌面交接) | 模型由独立 Gemini 桌面端选择。可由 Codex 或 Gemini 先接手。 |
+| **Gemini 桌面端** | [后台交接或人工确认](#gemini-桌面交接) | 模型由独立 Gemini 桌面端选择。可由 Codex 或 Gemini 先接手。 |
 | **Gemini · 反重力** | [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) | 同一入口可以开两个独立实例，分别选择 Neon、Carbon 或 Hydrogen。支持 Neon XHigh。 |
 | **Claude** | Antigravity 提供的 Sonnet 或 Opus | 默认未勾选。使用第三方模型额度，额度不足时暂停。 |
 | **DSH** | [DeepSeek Harness](https://www.deepseek.com/harness/) 的 [ACP 接口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/acp-app/README.md) | 默认未勾选。使用前在官方运行端配置凭据并确认计费方式。 |
@@ -248,7 +269,7 @@ cd wuyu-workstation
 - **Codex 读项目**　让 Codex 在只读沙箱里检查指定目录。
 - **Codex 可改项目**　允许 Codex 在指定目录实现和验证。并行复核分支保持只读。
 
-需要同伴查看最新代码时，点「选择共享文件」。工作站每轮重读选定的 UTF-8 文本，单个最多 32 KiB，合计 96 KiB。长上下文会截取。窗口自动排布和 Gemini 桌面自动交接需要 macOS 辅助功能权限。离线回放、人工交接与 CLI/ACP 协作不需要这项权限。
+需要同伴查看最新代码时，点「选择共享文件」。工作站每轮重读选定的 UTF-8 文本，单个最多 32 KiB，合计 96 KiB。长上下文会截取。窗口自动排布和 Gemini 桌面后台交接需要 macOS 辅助功能权限。离线回放、人工交接与 CLI/ACP 协作不需要这项权限。
 
 ## 开发与验证
 
@@ -259,6 +280,7 @@ cd wuyu-workstation
 ./bridge apps
 ./bridge threads
 ./Tests/check
+./Tests/render --quiet-only
 ./Tests/render --desktop-only
 ./Tests/render --board-only
 ./Tests/render --dock-only
@@ -266,6 +288,8 @@ cd wuyu-workstation
 ```
 
 [离线检查](Tests/check) 使用临时目录和模拟运行端。它覆盖消息关系、并发写入、分支会合、摘录隔离、桌面交接、暂停续跑、用量解析和悬浮栏几何。[窗口测试](Tests/WindowProbe.swift) 使用独立应用标识，截图输出到 `.build/qa/views`。
+
+[后台焦点测试](Tests/LiveQuiet.swift)使用 `Tests/live-quiet`，需要明确设置 `WUYU_LIVE_QUIET=1`、准备隐藏空白对话并提供全新目录。它会实际调用 Gemini 和 Codex 各一次。若操作者切换应用或输入框，严格的焦点核验可能不通过。
 
 [真实桌面接力测试](Tests/LiveDesktop.swift)通过 `Tests/live-desktop` 运行，需要显式设置 `WUYU_LIVE_DESKTOP=1` 并传入一个还不存在的目录。会向 Codex 和 Gemini 发送三个短回合，使用登录账号的额度。默认测试仅运行本地模拟和只读回放。
 
@@ -299,7 +323,8 @@ cd wuyu-workstation
 | --- | --- |
 | 接力看板与边缘提醒 | [RelayBoard.swift](RelayBoard.swift) · [BoardPanel.swift](BoardPanel.swift) |
 | 并行复核对照 | [ReviewComparison.swift](ReviewComparison.swift) |
-| Gemini 自动窗口与回信识别 | [GeminiAccessibility.swift](GeminiAccessibility.swift) · [GeminiDesktop.swift](GeminiDesktop.swift) |
+| 隐藏状态、空白对话与进度条 | [GeminiBackground.swift](GeminiBackground.swift) · [QuietProgress.swift](QuietProgress.swift) |
+| Gemini 回信识别 | [GeminiAccessibility.swift](GeminiAccessibility.swift) · [GeminiDesktop.swift](GeminiDesktop.swift) |
 | 独立 Gemini 交接 | [GeminiTurn.swift](GeminiTurn.swift) · [GeminiTransferView.swift](GeminiTransferView.swift) |
 | 额度读数解析 | [QuotaReading.swift](QuotaReading.swift) |
 | 路由规则与轮数上限 | [RelayPlan.swift](RelayPlan.swift) |

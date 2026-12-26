@@ -11,6 +11,7 @@ struct BoardFeature: View {
     let compare: (BoardTarget) -> Void
     @Environment(\.workstationPalette) private var p
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var retryError: String?
     private var tint: Color { item.phase.color(p) }
     private var live: RelayLive? { demo ? nil : team.live[item.id] }
     private var writable: Bool { !demo && !model.isReadOnly }
@@ -55,6 +56,22 @@ struct BoardFeature: View {
                     .lineLimit(2).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.font(.system(size: 12))
+            if !demo, let turn = team.desktopTurn(for: item.id), turn.help != nil {
+                HStack(spacing: 7) {
+                    Button {
+                        do {
+                            try team.retryDesktop(turn)
+                            retryError = nil
+                        } catch { retryError = error.localizedDescription }
+                    } label: {
+                        Label(turn.sendAttempt == nil ? "后台重试" : "只检查原窗口", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .semibold)).padding(.horizontal, 10).frame(height: 27)
+                            .foregroundStyle(p.returnLine).background(p.successWash, in: Capsule())
+                    }.buttonStyle(.plain).disabled(!turn.canRetry)
+                    Text(retryError ?? (turn.sendAttempt == nil ? "不会打开 Gemini 窗口" : "不会重复发送"))
+                        .font(.system(size: 11)).foregroundStyle(p.muted).lineLimit(2)
+                }
+            }
             if let live, !item.gathering, !item.phase.needsAttention {
                 Text(live.text).font(.system(size: 11)).lineLimit(1).foregroundStyle(p.returnLine)
             }

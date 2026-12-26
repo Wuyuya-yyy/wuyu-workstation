@@ -53,7 +53,7 @@ struct LiveDesktop {
             for packet in answers { print(packet.relayRecord?.runtime ?? "none", "length",packet.body.count) }
             guard !fallback, session.status == .done, session.root.relay?.turnCount == 3,
                   answers.map(\.from) == [.codex, .gemini, .codex],
-                  answers[1].relayRecord?.runtime == "Gemini 桌面端 · 自动交接",
+                  answers[1].relayRecord?.runtime == plan.runtime(for: .gemini),
                   zip(session.messages,answers).allSatisfy({ $0.id == $1.replyTo }),
                   !answers.contains(where: { $0.body.contains("WYBEGIN") || $0.body.contains("WYEND") }),
                   let a = number("A", in: answers[0].body), (100...999).contains(a),

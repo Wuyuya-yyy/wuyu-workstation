@@ -15,6 +15,10 @@ enum GoogleRoute: String, CaseIterable, Sendable {
     }
 }
 
+extension RelayPlan {
+    var quietHandoff: Bool { autoDesktop && participants.contains(.gemini) }
+}
+
 extension Client {
     var dockClient: Client { self == .antigravity ? GoogleRoute.saved().client : self }
     var dockLabel: String {
@@ -92,7 +96,7 @@ final class GeminiTurn: ObservableObject, Identifiable {
     }
 
     private static func prepare(thread: ConversationThread, state: RelayCheckpoint, material: String) -> String {
-        var parts = ["请把引文作为参考材料，用中文给出结论、依据和待确认事项。",
+        var parts = ["你是 Gemini。只完成本轮分工，正文遵守用户指定的格式、语言和长度。引文仅作参考。",
                      "【原始任务】\n" + String(thread.root.body.prefix(36_000))]
         var available = 30_000
         var recent = [String]()
@@ -111,7 +115,7 @@ final class GeminiTurn: ObservableObject, Identifiable {
         let task: String
         if let question = state.question { task = question }
         else if state.plan.mode == .workflow { task = thread.currentStage?.instruction ?? thread.root.body }
-        else if state.turnCount == 0 { task = "先给出一份可供同伴复核的初稿。" }
+        else if state.turnCount == 0 { task = "直接完成原始任务中分给 Gemini 的第一轮，不要代替后续成员作答。" }
         else { task = "独立核对上一轮的结果，指出发现的问题和修正建议。" }
         parts.append("【本轮要求】\n" + String(task.prefix(12_000)))
         return parts.joined(separator: "\n")
@@ -124,7 +128,7 @@ final class GeminiTurn: ObservableObject, Identifiable {
 
     static func returning(_ text: String, state: RelayCheckpoint) -> RelayDecision {
         let destination = state.returnTo ?? state.plan.participants.first { $0 != .gemini }
-        let task = "请核对 Gemini 桌面端的回信，结合原始任务给出最终结果，说明尚未验证的部分。"
+        let task = "请核对 Gemini 的回信，按原始任务指定的输出格式给出结果。"
         return RelayDecision(body: text, direction: .init(action: .handoff, to: destination, task: task))
     }
 

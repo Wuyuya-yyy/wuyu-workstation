@@ -12,12 +12,12 @@ struct DesktopRequest: Sendable {
     var end: String { "WYEND" + tag }
     var prompt: String {
         """
-        下面是无语工作站转交的一轮文字复核。请仅回复文本，不调用工具、发送消息或更改文件。
+        这是无语工作站转交的文字任务。请直接作答，不调用工具、发送消息或更改文件。
         \(text)
 
         【交接格式】为确认回复属于本轮，请在正文前后各加一行校验标记。不要解释标记，不要把整份答复放在代码块里。
         第一行只写 \(begin)
-        中间写你的完整答复。
+        中间只写本轮要求的正文，不要额外解释。
         最后一行只写 \(end)
         """
     }
@@ -43,8 +43,8 @@ struct DesktopRequest: Sendable {
 
 enum DesktopStep: String, Sendable {
     case queued = "正在排队，等待上一个 Gemini 交接完成"
-    case opening = "正在打开独立 Gemini 对话"
-    case composing = "正在核对新窗口和本轮任务"
+    case background = "正在连接后台 Gemini"
+    case composing = "核对后台对话和本轮任务"
     case submitted = "已点击提交，等待 Gemini 回复"
     case generating = "Gemini 桌面端正在回答"
     case checking = "正在确认完整回复"
@@ -52,14 +52,17 @@ enum DesktopStep: String, Sendable {
 }
 
 enum DesktopIssue: LocalizedError, Sendable {
-    case permission, unavailable, identity, newWindow, unsafeInput, changed, unknownDelivery
+    case permission, unavailable, identity, unsafeInput, changed, unknownDelivery
+    case notPrepared, backgroundLost, occupied
     case notFound, incomplete, unsupported, timeout, provider, tooLarge
     var errorDescription: String? {
         switch self {
+        case .occupied: "另一项交接正在使用 Gemini，请稍后在悬浮栏重试。"
+        case .notPrepared: "请在 Gemini 主窗口留一个空白对话，用 ⌘H 隐藏后点「后台重试」。"
+        case .backgroundLost: "Gemini 不再处于后台。请按 ⌘H 隐藏，再检查这次交接。"
         case .permission: "请在系统设置的「隐私与安全性 → 辅助功能」允许无语工作站。"
         case .unavailable: "没有找到已安装的 Gemini 桌面端，或客户端未能启动。"
         case .identity: "无法确认独立 Gemini 的签名或运行进程。"
-        case .newWindow: "没有找到唯一的新对话。请检查 Gemini 是否已登录，或关闭阻挡操作的对话框。"
         case .unsafeInput: "无法确认空白的 Gemini 对话和输入框，未向其他窗口发送。"
         case .changed: "窗口、输入内容或对话模式发生变化，已停止自动操作。"
         case .unknownDelivery: "没有收到提交确认。本轮不会再自动发送，请检查负责这一轮的窗口。"

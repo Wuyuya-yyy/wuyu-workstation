@@ -776,7 +776,7 @@ struct BoardSettings: View {
             defer { checking = false }
             do {
                 try await NativeGeminiDesktop.shared.checkComposer()
-                connectionNote = "已核对 Gemini 的空白对话、输入框和发送按钮。未发送消息。"
+                connectionNote = "Gemini 已隐藏，空白对话可用。已清除检测文字，没有发送。"
                 checkFailed = false
             } catch {
                 checkFailed = true
@@ -803,14 +803,14 @@ struct BoardSettings: View {
                     }), levels: GoogleRoute.allCases.map(\.label), title: "Gemini 运行端").frame(width: 295)
                 }
                 if route == .desktop {
-                    row("新任务默认自动交接 Gemini") {
-                        Button(checking ? "检测中…" : "检测连接") { checkDesktop() }
+                    row("新任务默认后台交接 Gemini") {
+                        Button(checking ? "检测中…" : "检测后台") { checkDesktop() }
                             .buttonStyle(WorkstationButtonStyle(.secondary, compact: true))
-                            .disabled(checking).help("新开一个空白窗口验证输入与发送控件，不提交消息。")
-                        Toggle("自动交接 Gemini", isOn: $automatic).labelsHidden().toggleStyle(.switch)
+                            .disabled(checking).help("只检查已经隐藏的空白对话，不启动应用，不打开窗口。")
+                        Toggle("后台交接 Gemini", isOn: $automatic).labelsHidden().toggleStyle(.switch)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(automatic ? "开始协作后，通过辅助功能在 Gemini 新对话中收发文字。仅处理本轮对话，不占用剪贴板。"
+                        Text(automatic ? "在 Gemini 主窗口留一个空白对话，按 ⌘H 隐藏。收发只在后台进行，进度显示在悬浮栏。未就绪时等待，不会弹出窗口。"
                                        : "使用独立 Gemini，在交接卡里核对任务和回复。")
                         if let connectionNote {
                             Text(connectionNote).foregroundStyle(checkFailed ? palette.warning : palette.returnLine)

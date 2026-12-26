@@ -50,6 +50,18 @@ extension RelayChecks {
     }
 
     static func desktopAutomationChecks() async throws {
+        let flags: [Bool?] = [nil,false,true]
+        for front in flags {
+            for hidden in flags {
+                for visible in [true,false] {
+                    for role in ["AXWindow","AXSheet","AXDialog",""] {
+                        let permitted = QuietGemini.allowed(front: front, hidden: hidden, visible: visible, windowRole: role)
+                        check(permitted == (front == false && hidden == true && !visible && role == "AXWindow"),
+                              "unknown, visible, foreground, and non-chat surfaces fail closed")
+                    }
+                }
+            }
+        }
         let identity = UUID()
         let test = DesktopRequest(id: identity, text: "只读校核", timeout: 20, resuming: false)
         let block = "\(test.begin)\n正文 45\n\(test.end)"
@@ -88,13 +100,22 @@ extension RelayChecks {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Wuyu-Desktop-\(UUID())")
         let store = BridgeStore(directory: root)
         defer { try? FileManager.default.removeItem(at: root) }
+        try store.prepareDirectory()
+        do {
+            let lease = try QuietGeminiLease(directory: root)
+            withExtendedLifetime(lease) {
+                reject("another process cannot bind the same composer") { _ = try QuietGeminiLease(directory: root) }
+            }
+        }
+        _ = try QuietGeminiLease(directory: root)
+        check(true, "composer can be reused when released")
         func row(_ title: String, _ lead: Client = .codex) throws -> ConversationThread {
             let packet = try store.send(from: lead == .codex ? .gemini : .codex, to: lead, subject: title,
                                         body: "校验 45", workspacePath: "/PRIVATE_CONTEXT", author: .user)
             return try store.readThread(packet.id)
         }
         let plan = RelayPlan.desktop(automatic: true)
-        check(plan.autoDesktop && !plan.requiresAntigravity, "automatic desktop only")
+        check(plan.autoDesktop && !plan.requiresAntigravity && plan.quietHandoff, "automatic desktop is always quiet")
         var badPlan = plan
         badPlan.desktopGemini = nil
         reject("ACP cannot be implicitly enabled") { try badPlan.validate(workspace: nil) }

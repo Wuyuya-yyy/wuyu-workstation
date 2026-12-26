@@ -55,6 +55,10 @@ final class BoardController {
     private var departureTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var noticePanel: BoardPanel?
+    private var progressPanel: QuietProgressPanel?
+    private var progressDismiss: Task<Void, Never>?
+    private var lastQuiet: UUID?
+    var hasProgress: Bool { progressPanel?.isVisible == true }
     private var notices: [BoardNotice] = []
     private var pointerClient: Client?
     private var generation = 0
@@ -92,6 +96,10 @@ final class BoardController {
     }
 
     func reposition() {
+        if let box = progressPanel, let origin = anchor() {
+            let size = QuietProgressLabel.size
+            box.setFrame(origin.frame(width: size.width, height: size.height), display: true)
+        }
         guard let box = board, let origin = anchor() else { return }
         let frame = origin.frame(width: compact ? 304 : 392, height: compact ? 65 : height)
         if box.frame != frame { box.setFrame(frame, display: true) }
@@ -114,6 +122,7 @@ final class BoardController {
             return
         }
         clearNotice()
+        progressPanel?.orderOut(nil)
         let ui = BoardPresentation(client: client, pinned: manual)
         height = model.displayedBoard.items.isEmpty ? 342 : 510
         let box = BoardPanel(origin.frame(height: height), title: "无语工作站接力看板")
@@ -152,9 +161,68 @@ final class BoardController {
         presentation = nil
         pointerClient = nil
         clearNotice()
+        syncProgress()
+    }
+
+    /// Never render a title, task body or provider output in the passive strip.
+    /// The expanded board is still available by hovering or an explicit click.
+    func syncProgress() {
+        guard model.isStageBarVisible, !model.isReadOnly, !isVisible, !blocked(), let origin = anchor() else {
+            progressPanel?.orderOut(nil)
+            return
+        }
+        let rows = model.board.items.filter { row in
+            guard row.checkpoint?.plan.quietHandoff == true else { return false }
+            return model.team.live[row.id] != nil
+        }
+        let item = rows.first(where: { $0.waitingForGemini }) ??
+            rows.first(where: { $0.id == lastQuiet }) ?? rows.first
+        if let item {
+            progressDismiss?.cancel()
+            progressDismiss = nil
+            lastQuiet = item.id
+            displayProgress(item, others: rows.count - 1, origin: origin)
+        } else if let last = lastQuiet, let done = model.board.items.first(where: { $0.id == last }),
+                  done.checkpoint?.plan.quietHandoff == true && done.phase != .working {
+            guard progressDismiss == nil else { return }
+            displayProgress(done, others: 0, origin: origin)
+            progressDismiss = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                self?.resetProgress()
+            }
+        } else { resetProgress() }
+    }
+
+    private func resetProgress() {
+        progressDismiss?.cancel()
+        progressDismiss = nil
+        lastQuiet = nil
+        progressPanel?.orderOut(nil)
+        progressPanel = nil
+    }
+
+    private func displayProgress(_ item: BoardItem, others: Int, origin: BoardAnchor) {
+        let size = QuietProgressLabel.size
+        let frame = origin.frame(width: size.width, height: size.height)
+        let box = progressPanel ?? QuietProgressPanel(frame: frame)
+        let label = QuietProgressStrip(team: model.team, item: item, others: others)
+        if let host = box.contentView as? NSHostingView<QuietProgressStrip> {
+            host.rootView = label
+        } else {
+            let host = NSHostingView(rootView: label)
+            host.sizingOptions = []
+            host.safeAreaRegions = []
+            host.frame = CGRect(origin: .zero, size: frame.size)
+            box.contentView = host
+        }
+        if frame != box.frame { box.setFrame(frame, display: true) }
+        progressPanel = box
+        if !box.isVisible { box.orderFrontRegardless() }
     }
 
     func update(_ incoming: [BoardNotice], reading: UUID?) {
+        syncProgress()
+        if hasProgress { clearNotice(); return }
         guard BoardPreferences.enabled(BoardPreferences.alerts), !model.isReadOnly, model.sheet == nil,
               model.isStageBarVisible, !isVisible, !blocked() else {
             clearNotice()
@@ -169,7 +237,7 @@ final class BoardController {
             if notice.urgent { return item.phase.needsAttention && item.phase != .paused }
             return item.phase != .working && !item.phase.needsAttention
         }
-        for notice in incoming.reversed() where notice.target.threadID != reading {
+        for notice in incoming.reversed() where notice.target.threadID != reading && byID[notice.target.threadID]?.checkpoint?.plan.quietHandoff != true {
             notices.removeAll { $0.target.threadID == notice.target.threadID }
             notices.insert(notice, at: 0)
         }

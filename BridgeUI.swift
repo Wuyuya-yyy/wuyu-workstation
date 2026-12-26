@@ -245,6 +245,7 @@ final class WorkstationModel: ObservableObject {
         team.onRefresh = { [weak self] in self?.refresh() }
         team.onFinish = { [weak self] id, info, failed in
             guard let self else { return }
+            if self.threads.first(where: { $0.id == id })?.root.relay?.plan.quietHandoff == true { return }
             if self.selectedThreadID == id { self.report(info, isError: failed) }
             self.showBanner(info)
             if !failed && BoardPreferences.enabled(BoardPreferences.sound) { NSSound(named: .init("Glass"))?.play() }
@@ -391,11 +392,12 @@ final class WorkstationModel: ObservableObject {
                     .filter({ added.contains($0.id) })
                     .sorted(by: { $0.createdAt > $1.createdAt })
                     .first {
-                    if newest.relayRecord == nil || newest.relayRecord?.target != nil {
+                    let quiet = loaded.first(where: { $0.id == newest.effectiveThreadId })?.root.relay?.plan.quietHandoff == true
+                    if !quiet && (newest.relayRecord == nil || newest.relayRecord?.target != nil) {
                         latestArrival = newest
                         onNewPacket?(newest)
                     }
-                    if fromWatcher && newest.author != .user && newest.relayRecord == nil && newest.templateId != "relay_review" {
+                    if !quiet && fromWatcher && newest.author != .user && newest.relayRecord == nil && newest.templateId != "relay_review" {
                         showBanner("收到 \(newest.senderLabel) → \(newest.recipientLabel)：\(newest.subject)")
                         if BoardPreferences.enabled(BoardPreferences.sound) { NSSound(named: .init("Glass"))?.play() }
                     }
@@ -1859,6 +1861,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         actionPage = page
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
+        relayBoard.syncProgress()
         if clickAwayMonitor == nil {
             clickAwayMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
                 guard let self else { return event }
@@ -1885,6 +1888,7 @@ private final class WorkstationCoordinator: NSObject, NSApplicationDelegate, NSW
         if let clickAwayMonitor { NSEvent.removeMonitor(clickAwayMonitor); self.clickAwayMonitor = nil }
         if let otherAppMonitor { NSEvent.removeMonitor(otherAppMonitor); self.otherAppMonitor = nil }
         reveal.hold(until: now + 0.20)
+        relayBoard.syncProgress()
     }
 
     private func dockFrame(edge: StageBarEdge, screen: NSScreen?) -> CGRect {

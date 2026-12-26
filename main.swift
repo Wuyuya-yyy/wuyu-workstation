@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 private let usage = """
-无语工作站 3.3.0 · Gemini 桌面自动交接与共享黑板
+无语工作站 3.4.0 · Gemini 后台交接与悬浮进度
 
 用法：bridge [--store 目录] 命令
   mcp                              以标准 stdio 模式启动本地 MCP Server
@@ -215,8 +215,8 @@ do {
             do {
                 try await NativeGeminiDesktop.shared.checkComposer()
                 let mode = GoogleRoute.saved().label
-                let policy = GoogleRoute.autoEnabled() ? "自动" : "人工"
-                print("检测通过 · \(mode) · \(policy)交接 · 已确认空白对话、输入框和提交按钮。未发送消息。")
+                let policy = GoogleRoute.autoEnabled() ? "后台" : "人工"
+                print("检测通过 · \(mode) · \(policy)交接 · 已确认隐藏的空白对话、输入框和提交按钮。未发送消息。")
                 exit(EXIT_SUCCESS)
             } catch {
                 FileHandle.standardError.write(Data(("桌面检测失败：\(error.localizedDescription)\n").utf8))

@@ -685,7 +685,7 @@ private struct NewSessionView: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 10)
                 if GoogleRoute.saved() == .desktop {
-                    Label(GoogleRoute.autoEnabled() ? "Gemini 桌面自动交接" : "Gemini 桌面交接", systemImage: "macwindow")
+                    Label(GoogleRoute.autoEnabled() ? "Gemini 后台交接" : "Gemini 桌面交接", systemImage: "macwindow")
                         .font(.system(size: 11.5, weight: .medium)).foregroundStyle(palette.returnLine)
                         .padding(.horizontal, 10).padding(.vertical, 4)
                         .background(palette.successWash, in: Capsule())

@@ -12,7 +12,7 @@ private actor PreviewDesktop: GeminiDesktopChannel, AgentTransport {
     func exchange(_ request: DesktopRequest, beforeSubmit: @MainActor @Sendable () throws -> Void,
                   progress: @MainActor @Sendable (DesktopStep) -> Void) async throws -> String {
         if !request.resuming {
-            await progress(.opening)
+            await progress(.background)
             try await beforeSubmit()
             await progress(.generating)
             try await Task.sleep(for: .seconds(2.7))
@@ -40,7 +40,7 @@ extension WindowProbe {
         let main = makeWindow(BridgeView(model: model), 1080, 718)
         try render(main, "desktop-launch")
         let preferences = makeWindow(BoardSettings().padding(12).foregroundStyle(theme.ink)
-            .background(theme.canvas).environment(\.workstationPalette, theme).tint(theme.accent), 600, 415)
+            .background(theme.canvas).environment(\.workstationPalette, theme).tint(theme.accent), 600, 445)
         try render(preferences, "desktop-preferences")
         let initial = makeWindow(RelaySetup(existing: nil, draft: "请分两轮核对页码压缩函数的边界条件，最后由 Codex 汇总。",
                                             fetchCatalog: false, onStart: { _ in })

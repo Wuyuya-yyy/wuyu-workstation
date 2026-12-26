@@ -112,6 +112,7 @@ done
     "$root/SessionInspector.swift" \
     "$root/TimelineRail.swift" \
     "$root/BoardGeometry.swift" \
+    "$root/QuietProgress.swift" \
     "$root/BoardPanel.swift" \
     "$root/RelayBoardView.swift" \
     "$root/ReviewComparison.swift" \
@@ -123,6 +124,7 @@ done
     "$root/QuotaView.swift" \
     "$root/QuotaReading.swift" \
     "$root/AgentTransport.swift" \
+    "$root/GeminiBackground.swift" \
     "$root/GeminiAccessibility.swift" \
     "$root/GeminiDesktop.swift" \
     "$root/GeminiTurn.swift" \
